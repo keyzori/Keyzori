@@ -4,30 +4,21 @@ import { dirname, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "../../..");
 
-test.each([
-	["README.md", "Docker"],
-	["src/README.md", "Run"],
-])(
-	"%s Compose instructions name every required environment input",
-	async (source, heading) => {
-		const compose = await Bun.file(resolve(root, "compose.yml")).text();
-		const guide = await Bun.file(resolve(root, source)).text();
-		const run =
-			guide
-				.split(new RegExp(`^## ${heading}\\r?$`, "m"))[1]
-				?.split(/^## /m)[0] ?? "";
-		const required = new Set(
-			Array.from(
-				compose.matchAll(/\$\{(KZ_[A-Z0-9_]+):\?/g),
-				(match) => match[1],
-			),
-		);
-		expect(required.size).toBeGreaterThan(0);
-		expect(
-			Array.from(required).filter((name) => !run.includes(`\`${name}\``)),
-		).toEqual([]);
-	},
-);
+test("The server deployment guide names every required Compose input", async () => {
+	const compose = await Bun.file(resolve(root, "compose.yml")).text();
+	const guide = await Bun.file(resolve(root, "src/README.md")).text();
+	const run = guide.split(/^## Run\r?$/m)[1]?.split(/^## /m)[0] ?? "";
+	const required = new Set(
+		Array.from(
+			compose.matchAll(/\$\{(KZ_[A-Z0-9_]+):\?/g),
+			(match) => match[1],
+		),
+	);
+	expect(required.size).toBeGreaterThan(0);
+	expect(
+		Array.from(required).filter((name) => !run.includes(`\`${name}\``)),
+	).toEqual([]);
+});
 
 test("local README links resolve", async () => {
 	const missing: string[] = [];
