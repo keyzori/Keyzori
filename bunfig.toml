@@ -21,6 +21,8 @@ ignorePatterns = [
   "dist/",
   ".cache/",
   "src/core/database/migrations/",
+  # Release Please owns these generated files.
+  "CHANGELOG.md",
   ".release-please-manifest.json",
   "renovate.json",
 ]
