@@ -7,6 +7,7 @@
 * Licence validation omits registered hardware IDs, registered IPs and allowed IP rules. Authorised licence detail reads still include these fields.
 * Webhook updates and enable or disable commands return ID-only acknowledgements for callers without `webhooks:read`, including on replay.
 * Bulk licence updates accept up to 256 requested licence-meter pairs, counting both upserts and removals across the selected licences.
+* Runtime database credentials need settings read access and must not own the database or application schemas. Apply the new index migration before starting the updated server.
 
 ## [3.0.0-beta.2](https://github.com/keyzori/Keyzori/compare/v3.0.0-beta.1...v3.0.0-beta.2) (2026-11-18)
 
@@ -43,7 +44,6 @@
 - Require an explicit counter adjustment action and schedule interval. Timestamp writes use millisecond precision. Disable an enabled licence before moving it off a disabled parent. Write-only group, user and licence operations return identifiers instead of existing administrative detail; newly issued credentials are still returned once.
 - Bind combined history to receiver group selections as well as owner grants. Stage webhook signing-key rotation, install the new key at the receiver and explicitly activate its ID. Measure webhook history retention from the terminal transition.
 - Bind event cursors to grant generations, include a snapshot watermark in the stream ready frame, and start cursorless replay at the retained floor. Reject incompatible administrative receipts without repeating an unexpired operation.
-- Require settings read grants and reject database or application schema ownership for runtime credentials. Apply the forward index migration before starting the updated server.
 - Require explicit migrator credentials for restore preparation and restricted privileges for serving. Apply the forward migration before restarting replicas; serving no longer reconstructs a missing event checkpoint.
 
 V3 is beta. Incompatible databases are refused without resetting or deleting their data. The developer and implementation guides describe the resulting contract; no compatibility layer or in-place data conversion is supplied.
