@@ -45,7 +45,7 @@ export const createApp = (
 			"X-Content-Type-Options": "nosniff",
 			"Referrer-Policy": "no-referrer",
 		})
-		.request(async ({ request, set, server }) => {
+		.onRequest(async ({ request, set, server }) => {
 			const context = tracker.begin(request);
 			set.headers["X-Request-Id"] = context.requestId;
 			await services.requests.admit(
@@ -77,7 +77,7 @@ export const createApp = (
 				maxAge: 0,
 			}),
 		)
-		.parse(({ request }) => boundary.parse(request))
+		.onParse(({ request }) => boundary.parse(request))
 		.mapResponse(({ responseValue, request, set }) => {
 			if (
 				responseValue instanceof Response ||
@@ -94,7 +94,7 @@ export const createApp = (
 				{ status },
 			);
 		})
-		.error(({ error, request, set }) => {
+		.onError(({ error, request, set }) => {
 			const response = boundary.error(error, request);
 			set.headers["X-Request-Id"] = tracker.begin(request).requestId;
 			set.status = response.status;

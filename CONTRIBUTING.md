@@ -1,6 +1,6 @@
 # Contributing
 
-Keyzori runs directly from TypeScript using Bun. Use the exact runtime from `.bun-version` and `.bun-revision`; dependency versions remain locked, including the Elysia 2 beta and Drizzle 1 release candidate.
+Keyzori runs directly from TypeScript using Bun. Use the exact runtime from `.bun-version` and `.bun-revision`; dependency versions remain locked, including the Elysia 2 release candidate and Drizzle 1 release candidate.
 
 ```sh
 test "$(bun --revision)" = "$(cat .bun-revision)"

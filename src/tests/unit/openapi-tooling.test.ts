@@ -49,6 +49,7 @@ test("offline OpenAPI preserves registry authority, mandatory idempotency and ex
 			).toMatchObject({
 				in: "header",
 				required: contract.idempotency === "required",
+				schema: { pattern: "^[!-~]{1,256}$" },
 			});
 		if (["resource", "audits", "deliveries"].includes(contract.query ?? "")) {
 			expect(
@@ -57,7 +58,14 @@ test("offline OpenAPI preserves registry authority, mandatory idempotency and ex
 			expect(
 				parameters.find((parameter) => parameter.name === "limit"),
 			).toMatchObject({ schema: { minimum: 1, maximum: 100 } });
+			const limit = parameters.find((parameter) => parameter.name === "limit");
+			expect(object(limit?.schema)).not.toHaveProperty("default");
 		}
+		const limited = object(operation.responses)["429"];
+		if (limited)
+			expect(object(limited).headers).toMatchObject({
+				"Retry-After": { schema: { type: "integer", minimum: 1 } },
+			});
 		if (contract.query === "resource" || contract.query === "deliveries")
 			expect(parameters.some((parameter) => parameter.name === "id")).toBe(
 				false,

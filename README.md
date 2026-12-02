@@ -12,6 +12,8 @@ Keyzori is a self-hosted API for issuing licence keys, checking access and track
 - Scope API keys by action and group.
 - Track usage, inspect audit history and send signed webhooks.
 
+To check a licence from a new project, copy [check-licence.mjs](src/examples/check-licence.mjs) into an empty folder. Set `KEYZORI_LICENCE` to an enabled, ungrouped test licence and run `bun check-licence.mjs`. The example connects to localhost by default. Set `KEYZORI_URL` to your server's HTTPS base URL for a remote deployment. Exit codes are 0 for access granted, 1 for access denied and 2 when the service cannot supply a decision.
+
 > [!IMPORTANT]
 > **V3 is in beta.** It needs a fresh PostgreSQL database and is not compatible with the older API. See [deployment options](https://github.com/keyzori/Keyzori/wiki/Deployment).
 
