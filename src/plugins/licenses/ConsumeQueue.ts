@@ -1,10 +1,12 @@
 import { DatabaseFailure } from "../../core/http/HttpError";
 
-export type ChargeOutcome<T> = { result: T } | { error: unknown } | "isolated";
+export type ChargeOutcome<T> =
+	{ result: T } | { error: unknown } | "isolated" | "skipped";
 type Charge = { credential: string; licenseId: string; deadline: number };
 type Waiting<J, T> = {
 	job: J;
 	groupable: boolean;
+	groupSkips?: number;
 	lockDeadline?: number;
 	resolve: (value: T) => void;
 	reject: (error: unknown) => void;
@@ -127,6 +129,8 @@ export class ConsumeQueue<J extends Charge, T> {
 		const batch = [first];
 		this.licenses.add(first.job.licenseId);
 		const together = first.groupable && first.job.deadline - now >= 1000;
+		let earliest = first.job.deadline;
+		let latest = first.job.deadline;
 		this.pending = this.pending.filter((entry) => {
 			if (entry === first) return false;
 			if (
@@ -135,12 +139,17 @@ export class ConsumeQueue<J extends Charge, T> {
 				(this.blockedUntil.get(entry.job.licenseId) ?? 0) > now ||
 				batch.length === 16 ||
 				entry.job.credential !== first.job.credential ||
-				Math.abs(entry.job.deadline - first.job.deadline) > 50 ||
+				entry.job.deadline - now < 1000 ||
+				Math.max(latest, entry.job.deadline) -
+					Math.min(earliest, entry.job.deadline) >
+					200 ||
 				this.licenses.has(entry.job.licenseId)
 			)
 				return true;
 			this.licenses.add(entry.job.licenseId);
 			batch.push(entry);
+			earliest = Math.min(earliest, entry.job.deadline);
+			latest = Math.max(latest, entry.job.deadline);
 			return false;
 		});
 		for (const entry of batch) clearTimeout(entry.timer);
@@ -172,10 +181,22 @@ export class ConsumeQueue<J extends Charge, T> {
 			);
 			if (outcomes.length !== batch.length)
 				throw new Error("Incomplete consumption batch");
+			const now = Date.now();
 			for (const [index, entry] of batch.entries()) {
 				const outcome = outcomes[index]!;
-				if (outcome === "isolated") {
-					entry.groupable = false;
+				if (outcome === "isolated" || outcome === "skipped") {
+					entry.groupable =
+						outcome === "skipped" &&
+						(entry.groupSkips ?? 0) < 2 &&
+						entry.job.deadline - now >= 1000;
+					if (outcome === "skipped") entry.lockDeadline ??= now + 5000;
+					if (entry.groupable) {
+						entry.groupSkips = (entry.groupSkips ?? 0) + 1;
+						this.blockedUntil.set(
+							entry.job.licenseId,
+							now + 2 ** entry.groupSkips,
+						);
+					}
 					this.enqueue(entry);
 				} else {
 					this.outstanding--;

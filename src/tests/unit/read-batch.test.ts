@@ -65,3 +65,26 @@ test("a slow database coalesces queued readers instead of consuming more pool sl
 	expect(peak).toBe(2);
 	expect(Math.max(...sizes)).toBeLessThanOrEqual(32);
 });
+
+test("expired queued readers leave a full batch available to surviving requests", async () => {
+	const release = Promise.withResolvers<void>();
+	const sizes: number[] = [];
+	const reads = new ReadBatch<number, number>(async (keys) => {
+		sizes.push(keys.length);
+		await release.promise;
+		return keys;
+	});
+	const keys = Array.from({ length: 32 }, (_, i) => i);
+	const occupied = [...keys, ...keys].map((key) => reads.get(key));
+	const expired = keys.slice(1).map((key) => reads.get(key, Date.now() + 40));
+	const surviving = keys.map((key) => reads.get(key));
+	try {
+		const results = await Promise.allSettled(expired);
+		expect(results.every((entry) => entry.status === "rejected")).toBe(true);
+	} finally {
+		release.resolve();
+	}
+	await Promise.all(occupied);
+	expect(await Promise.all(surviving)).toEqual(keys);
+	expect(sizes).toEqual([32, 32, 32]);
+});

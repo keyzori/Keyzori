@@ -130,22 +130,33 @@ export class AuthService {
 		scope: string,
 	): Promise<$Principal> {
 		if (principal.kind === "root") return principal;
-		const [snapshot] = await tx
-			.select()
+		const credential = and(
+			eq(apiKeys.id, principal.id),
+			eq(apiKeys.secretHash, principal.credentialHash),
+		);
+		const lock = tx
+			.select({ id: apiKeys.id })
 			.from(apiKeys)
-			.where(eq(apiKeys.id, principal.id))
+			.where(credential)
 			.for("share");
-		if (!snapshot || snapshot.secretHash !== principal.credentialHash)
-			throw new HttpError("UNAUTHORIZED");
-		// A locking SELECT may wait through a concurrent UPDATE under READ COMMITTED.
-		// Fetch grants in the *next* statement, after the lock is actually held.
-		const [grants] = await tx
-			.select({ groupIds: apiKeyGrantIds, now: sql<Date>`clock_timestamp()` })
+		const snapshot = tx
+			.select({
+				key: apiKeys,
+				groupIds: apiKeyGrantIds,
+				now: sql<Date>`clock_timestamp()`,
+			})
 			.from(apiKeys)
-			.where(eq(apiKeys.id, snapshot.id));
-		if (!grants) throw new HttpError("UNAUTHORIZED");
-		this.active(snapshot, grants.now);
-		const current = this.principal(snapshot, grants.groupIds);
+			.where(credential);
+		// Bun executes the two statements in order on the reserved connection.
+		// READ COMMITTED takes the grant snapshot after any wait for rotation or revocation.
+		const [[locked], [row]] = await Promise.all([
+			lock.execute(),
+			snapshot.execute(),
+		]);
+		if (!locked || !row || row.key.secretHash !== principal.credentialHash)
+			throw new HttpError("UNAUTHORIZED");
+		this.active(row.key, row.now);
+		const current = this.principal(row.key, row.groupIds);
 		this.require(current, scope);
 		return current;
 	}

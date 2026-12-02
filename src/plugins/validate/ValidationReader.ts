@@ -164,7 +164,7 @@ export class ValidationReader {
 		return this.database.transaction(
 			async (tx) => {
 				const hashes = [...new Set(lookups.map((lookup) => lookup.hash))];
-				const locked = await tx
+				const lock = tx
 					.select({ id: licenses.id, hash: licenses.keyHash })
 					.from(licenses)
 					.where(
@@ -172,24 +172,30 @@ export class ValidationReader {
 					)
 					.orderBy(asc(licenses.id))
 					.for("share", { skipLocked: true });
-				const ids = new Map(locked.map((row) => [row.hash, row.id]));
-				const snapshots = await validationBatchSnapshots(
+				const snapshot = validationBatchSnapshots(
 					tx,
 					lookups.map((lookup, slot) => ({
 						slot,
-						id: ids.get(lookup.hash),
 						hash: lookup.hash,
 						hardware: lookup.input.hardwareId,
 						ip: lookup.clientIp,
 					})),
 				);
+				// Both bound statements use this transaction's connection. Bun sends
+				// them in order, so the snapshot starts after the row locks are taken.
+				const [locked, snapshots] = await Promise.all([
+					lock.execute(),
+					snapshot.execute(),
+				]);
+				const ids = new Map(locked.map((row) => [row.hash, row.id]));
 				const outcomes: Outcome[] = [];
 				if (snapshots.length !== lookups.length)
 					throw new Error("Incomplete validation snapshot");
 				for (const row of snapshots) {
 					const lookup = lookups[row.slot];
 					if (!lookup) throw new Error("Invalid validation batch slot");
-					if (row.busy) outcomes[row.slot] = "busy";
+					if (row.license && row.license.id !== ids.get(lookup.hash))
+						outcomes[row.slot] = "busy";
 					else if (
 						row.license &&
 						(row.license.allowedIps.length ||

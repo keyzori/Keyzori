@@ -7,6 +7,7 @@ import { licenses } from "../../core/database/schema/licenses";
 import { receipts } from "../../core/database/schema/receipts";
 import { usageOperations } from "../../core/database/schema/usageOperations";
 import { KeyGenerator } from "../../core/security/KeyGenerator";
+import { SecretHasher } from "../../core/security/SecretHasher";
 import { Database } from "../../core/database/Database";
 import { Eligibility } from "../../plugins/validate/Eligibility";
 import { ValidationReader } from "../../plugins/validate/ValidationReader";
@@ -53,9 +54,68 @@ test("validation reads current policy and meter balances together after locking 
 	}
 });
 
+test("both validation statements are dispatched in order while a rotation holds the table lock", async () => {
+	const issued = await active("10");
+	const replacement = Bun.randomUUIDv7();
+	const held = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const writer = context.database.orm.transaction(async (tx) => {
+		await tx.execute(sql`lock table licenses in exclusive mode`);
+		held.resolve();
+		await release.promise;
+		await tx
+			.update(licenses)
+			.set({ keyHash: new SecretHasher().hash(replacement) })
+			.where(eq(licenses.id, issued.data.id));
+		const [updated] = await tx
+			.update(meters)
+			.set({ value: "7" })
+			.where(eq(meters.licenseId, issued.data.id))
+			.returning({ at: sql<Date>`clock_timestamp()` });
+		return updated!.at;
+	});
+	await held.promise;
+	const sent: string[] = [];
+	const logger: Logger = NoopLogger.prototype;
+	const observe = spyOn(logger, "logQuery").mockImplementation((query) => {
+		if (query.includes("for share skip locked")) sent.push("lock");
+		else if (query.includes('from "license_meters"')) sent.push("snapshot");
+	});
+	const reader = new ValidationReader(
+		context.database,
+		new Eligibility(context.settings, context.ip),
+		new LicenseView(context.meters),
+	);
+	const pending = Promise.all(
+		[issued.credential, replacement].map((license) =>
+			reader.read({ license }, "127.0.0.1", Date.now() + 4000),
+		),
+	);
+	try {
+		await context.fixture.waitForBlockedQuery(
+			'%from "licenses"%for share skip locked%',
+		);
+		expect(sent).toEqual(["lock", "snapshot"]);
+	} finally {
+		release.resolve();
+		observe.mockRestore();
+		await Promise.allSettled([writer, pending]);
+	}
+	const at = await writer;
+	const [old, rotated] = await pending;
+	expect(old!.data).toMatchObject({ code: "LICENSE_INVALID", license: null });
+	expect(rotated!.data.license?.id).toBe(issued.data.id);
+	expect(rotated!.data.license?.meters[0]?.value).toBe("7");
+	expect(Date.parse(rotated!.data.evaluatedAt)).toBeGreaterThanOrEqual(
+		at.getTime(),
+	);
+});
+
 test("a queued validation sees the meter and database instant after its licence lock", async () => {
 	const issued = await active("10");
 	const held = Promise.withResolvers<void>();
+	const change = Promise.withResolvers<void>();
+	const changed = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const writer = context.database.orm.transaction(async (tx) => {
 		await tx
@@ -64,26 +124,44 @@ test("a queued validation sees the meter and database instant after its licence 
 			.where(eq(licenses.id, issued.data.id))
 			.for("update");
 		held.resolve();
-		await release.promise;
-		const [changed] = await tx
+		await change.promise;
+		const [updated] = await tx
 			.update(meters)
 			.set({ value: "7" })
 			.where(eq(meters.licenseId, issued.data.id))
 			.returning({ now: sql<Date>`clock_timestamp()` });
-		if (!changed) throw new Error("Missing meter fixture");
-		return changed.now;
+		if (!updated) throw new Error("Missing meter fixture");
+		changed.resolve();
+		await release.promise;
+		return updated.now;
 	});
 	await held.promise;
-	const validation = context.validation.validate(
-		{ license: issued.credential },
-		context.operation(),
-	);
+	// Pause the snapshot after SKIP LOCKED has passed the writer. The update
+	// stays uncommitted until validation has parked on its own licence lock.
+	const snapshotGate = context.database.orm.transaction(async (tx) => {
+		await tx.execute(sql`lock table settings in access exclusive mode`);
+		const validation = context.validation.validate(
+			{ license: issued.credential },
+			context.operation(),
+		);
+		await context.fixture.waitForBlockedQuery(
+			"%submitted.slot%statement_timestamp()%",
+		);
+		change.resolve();
+		await changed.promise;
+		return { validation };
+	});
 	try {
+		await snapshotGate;
 		await context.fixture.waitForBlockedQuery('%from "licenses"%for share%');
 	} finally {
+		change.resolve();
 		release.resolve();
 	}
-	const [writtenAt, result] = await Promise.all([writer, validation]);
+	const [writtenAt, result] = await Promise.all([
+		writer,
+		(await snapshotGate).validation,
+	]);
 	expect(result.data.license?.meters[0]?.value).toBe("7");
 	expect(Date.parse(result.data.evaluatedAt)).toBeGreaterThanOrEqual(
 		writtenAt.getTime(),

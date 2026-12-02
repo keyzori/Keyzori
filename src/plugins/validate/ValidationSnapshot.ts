@@ -58,18 +58,14 @@ const snapshotColumns = {
 	user,
 	meters: meterRowsColumn(),
 	...eligibilityColumns(sql`submitted.hardware`, sql`submitted.ip`),
-	// A skipped key that still exists must wait for its writer in a separate transaction.
-	busy: sql<boolean>`case when submitted.id is null and submitted.hash is not null then exists(
-		select 1 from licenses candidate where candidate.key_hash = submitted.hash
-	) else false end`,
 };
 
 /** The new statement snapshot sees anything committed while acquiring the licence locks. */
-function readSnapshots(tx: $Transaction, submitted: SQL) {
+function readSnapshots(tx: $Transaction, submitted: SQL, match: SQL) {
 	return tx
 		.select(snapshotColumns)
 		.from(submitted)
-		.leftJoin(licenses, sql`${licenses.id} = submitted.id`)
+		.leftJoin(licenses, match)
 		.leftJoin(groups, eq(groups.id, licenses.groupId))
 		.leftJoin(users, eq(users.id, licenses.userId))
 		.leftJoin(settings, eq(settings.id, 1));
@@ -84,8 +80,9 @@ export async function validationSnapshot(
 	const [row] = await readSnapshots(
 		tx,
 		sql`(values
-		(0, ${licenseId ?? null}::uuid, null::text, ${hardwareId ?? null}::text, ${clientIp}::text)
-	) as submitted(slot, id, hash, hardware, ip)`,
+		(0, ${licenseId ?? null}::uuid, ${hardwareId ?? null}::text, ${clientIp}::text)
+	) as submitted(slot, id, hardware, ip)`,
+		sql`${licenses.id} = submitted.id`,
 	);
 	if (!row) throw new Error("Database time unavailable");
 	return row;
@@ -95,7 +92,6 @@ export function validationBatchSnapshots(
 	tx: $Transaction,
 	lookups: {
 		slot: number;
-		id?: string;
 		hash: string;
 		hardware?: string;
 		ip: string;
@@ -104,7 +100,8 @@ export function validationBatchSnapshots(
 	return readSnapshots(
 		tx,
 		sql`jsonb_to_recordset(${JSON.stringify(lookups)}::text::jsonb)
-		as submitted(slot integer, id uuid, hash text, hardware text, ip text)`,
+		as submitted(slot integer, hash text, hardware text, ip text)`,
+		sql`${licenses.keyHash} = submitted.hash`,
 	);
 }
 

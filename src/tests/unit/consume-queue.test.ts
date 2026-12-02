@@ -86,3 +86,58 @@ test("isolated fallbacks acquire permits again and serialize a shared licence ac
 	expect(peak).toBe(2);
 	expect(overlapping).toBe(false);
 });
+
+test("persistent grouped lock misses have bounded retries and policy fallbacks go straight to a singleton", async () => {
+	const attempts: string[][] = [],
+		singles: string[] = [];
+	const queue = new ConsumeQueue<Job, string>(
+		1,
+		async ({ licenseId }) => {
+			singles.push(licenseId);
+			return licenseId;
+		},
+		async (jobs) => {
+			attempts.push(jobs.map(({ licenseId }) => licenseId));
+			return jobs.map(({ licenseId }) =>
+				licenseId === "policy" ? "isolated" : "skipped",
+			);
+		},
+	);
+	const ids = ["busy-1", "busy-2", "policy"];
+	expect(await Promise.all(ids.map((id) => queue.get(job("a", id))))).toEqual(
+		ids,
+	);
+	expect(attempts).toEqual([ids, ids.slice(0, 2), ids.slice(0, 2)]);
+	expect(singles.sort()).toEqual([...ids].sort());
+});
+
+test("queued charges combine across 200ms of deadlines while short deadlines and wider spans run separately", async () => {
+	const groups: { ids: string[]; deadline: number }[] = [],
+		singles: string[] = [];
+	const queue = new ConsumeQueue<Job, string>(
+		2,
+		async ({ licenseId }) => {
+			singles.push(licenseId);
+			return licenseId;
+		},
+		async (jobs, deadline) => {
+			groups.push({ ids: jobs.map((j) => j.licenseId), deadline });
+			return jobs.map((j) => ({ result: j.licenseId }));
+		},
+	);
+	const base = Date.now() + 4000;
+	const inputs = [
+		{ credential: "a", licenseId: "first", deadline: base },
+		{ credential: "a", licenseId: "earlier", deadline: base - 140 },
+		{ credential: "a", licenseId: "at boundary", deadline: base + 60 },
+		{ credential: "a", licenseId: "past boundary", deadline: base + 61 },
+		{ credential: "a", licenseId: "short", deadline: Date.now() + 500 },
+	];
+	expect(await Promise.all(inputs.map((input) => queue.get(input)))).toEqual(
+		inputs.map((j) => j.licenseId),
+	);
+	expect(groups).toEqual([
+		{ ids: ["first", "earlier", "at boundary"], deadline: base - 140 },
+	]);
+	expect(singles.sort()).toEqual(["past boundary", "short"]);
+});

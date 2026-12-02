@@ -1,4 +1,4 @@
-import { and, asc, inArray, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { usageOperations } from "../../core/database/schema/usageOperations";
 import { licenses } from "../../core/database/schema/licenses";
 import { audits } from "../../core/database/schema/audits";
@@ -326,23 +326,25 @@ export class LicenseUsage {
 		jobs: Charge[],
 		principal: $Principal,
 	): Promise<ChargeOutcome<Result>[]> {
-		const locked = await tx
-			.select({ id: licenses.id })
-			.from(licenses)
-			.where(
-				and(
-					inArray(
-						licenses.id,
-						jobs.map((j) => j.licenseId),
-					),
-					this.auth.groupFilter(principal, licenses.groupId),
-				),
+		const visible =
+			this.auth.groupFilter(principal, licenses.groupId) ?? sql`true`;
+		const locks = await tx.execute<{
+			id: string;
+			state: "held" | "skipped" | "missing";
+		}>(sql`
+			with requested as (
+				select jsonb_array_elements_text(${JSON.stringify(jobs.map((job) => job.licenseId))}::text::jsonb)::uuid as id
+			), locked as (
+				select ${licenses.id} from ${licenses} join requested on requested.id = ${licenses.id}
+				where ${visible} order by ${licenses.id} for update of ${licenses} skip locked
 			)
-			.orderBy(asc(licenses.id))
-			.for("update", { skipLocked: true });
-		const ids = new Set(locked.map((row) => row.id));
+			select requested.id, case when locked.id is not null then 'held'
+				when exists (select 1 from ${licenses} where ${licenses.id} = requested.id and ${visible})
+				then 'skipped' else 'missing' end as state
+			from requested left join locked using (id)`);
+		const states = new Map(locks.map(({ id, state }) => [id, state]));
 		const lookups = jobs.flatMap((job, slot) =>
-			ids.has(job.licenseId)
+			states.get(job.licenseId) === "held"
 				? [
 						{
 							slot,
@@ -357,7 +359,18 @@ export class LicenseUsage {
 		const snapshots = lookups.length
 			? await readUsageSnapshots(tx, lookups, principal.id)
 			: [];
-		const outcomes: ChargeOutcome<Result>[] = jobs.map(() => "isolated");
+		const outcomes: ChargeOutcome<Result>[] = jobs.map(({ licenseId }) => {
+			switch (states.get(licenseId)) {
+				case "held":
+					return "isolated";
+				case "skipped":
+					return "skipped";
+				case "missing":
+					return { error: new HttpError("NOT_FOUND") };
+				default:
+					throw new Error("Missing licence lock result");
+			}
+		});
 		const ready: {
 			job: Charge;
 			snapshot: UsageSnapshot;

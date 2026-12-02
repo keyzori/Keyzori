@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
-import { asc, eq, sql } from "drizzle-orm";
+import { asc, eq, inArray, sql } from "drizzle-orm";
 import { NoopLogger, type Logger } from "drizzle-orm/logger";
 import { TypeBoxValidator } from "elysia";
 import { audits } from "../../core/database/schema/audits";
@@ -485,10 +485,10 @@ test("grouped consumes isolate a locked licence, an invalid increment and a repl
 	await context.apiKeys.enable({ ids: [key.data.id] }, context.operation());
 	const principal = await context.auth.authenticate(`Bearer ${key.credential}`);
 	const issued = await Promise.all(
-		Array.from({ length: 7 }, (_, index) =>
+		Array.from({ length: 8 }, (_, index) =>
 			context.licenses.create(
 				{
-					groupId: group.data.id,
+					groupId: index === 7 ? null : group.data.id,
 					meters: {
 						upsert: [
 							{
@@ -545,8 +545,17 @@ test("grouped consumes isolate a locked licence, an invalid increment and a repl
 		const expired = expect(charge(6)).rejects.toMatchObject({
 			code: "SERVICE_UNAVAILABLE",
 		});
+		const invisible = expect(charge(7)).rejects.toMatchObject({
+			code: "NOT_FOUND",
+		});
+		const absent = expect(
+			context.licenses.consume(
+				{ licenseId: Bun.randomUUIDv7(), usage: { requests: "1" } },
+				{ ...context.operation(), principal },
+			),
+		).rejects.toMatchObject({ code: "NOT_FOUND" });
 		const accepted = await Promise.all([first, second, replay]);
-		await Promise.all([rejected, exhausted, expired]);
+		await Promise.all([rejected, exhausted, expired, invisible, absent]);
 		expect(accepted.map((r) => r.data.replayed)).toEqual([false, false, true]);
 		expect(accepted[2]?.data.id).toBe(previous.data.id);
 		expect(
@@ -583,6 +592,64 @@ test("grouped consumes isolate a locked licence, an invalid increment and a repl
 			expect(state.usage[0]?.groupId).toBe(group.data.id);
 			expect(state.usage[0]?.requestId).toBe(operations[index]!.requestId);
 		}
+	}
+});
+
+test("licences skipped behind a short read lock rejoin one guarded update after the reader commits", async () => {
+	const issued = await Promise.all(
+		Array.from({ length: 4 }, () =>
+			context.licenses.create(
+				{ meters: { upsert: [{ name: "requests" }] } },
+				context.operation(),
+			),
+		),
+	);
+	const ids = issued.map((row) => row.data.id);
+	await context.licenses.enable({ ids }, context.operation());
+	const held = Promise.withResolvers<void>(),
+		release = Promise.withResolvers<void>();
+	const reader = context.database.transaction(async (tx) => {
+		await tx
+			.select({ id: licenses.id })
+			.from(licenses)
+			.where(inArray(licenses.id, ids.slice(0, 2)))
+			.for("share");
+		held.resolve();
+		await release.promise;
+	});
+	await held.promise;
+	const updates: number[] = [];
+	const increment = context.meters.increment.bind(context.meters);
+	const spy = spyOn(context.meters, "increment").mockImplementation(
+		async (tx, requested) => {
+			updates.push(requested.length);
+			// The two unlocked licences reached their write, so the other two
+			// were definitely skipped by this group's earlier lock statement.
+			release.resolve();
+			await reader;
+			return increment(tx, requested);
+		},
+	);
+	try {
+		const results = await Promise.all(
+			ids.map((licenseId) =>
+				context.licenses.consume(
+					{ licenseId, usage: { requests: "1" } },
+					context.operation(),
+				),
+			),
+		);
+		expect(results.map((row) => row.data.replayed)).toEqual([
+			false,
+			false,
+			false,
+			false,
+		]);
+		expect(updates).toEqual([2, 2]);
+	} finally {
+		spy.mockRestore();
+		release.resolve();
+		await reader;
 	}
 });
 
