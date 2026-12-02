@@ -217,10 +217,6 @@ test("idempotency expiry is evaluated after waiting for its command lock", async
 	const input = { ids: [issued.data.id] };
 	await context.licenses.disable(input, operation);
 	await context.licenses.enable(input, context.operation());
-	await context.database.orm
-		.update(receipts)
-		.set({ expiresAt: new Date(Date.now() + 200) })
-		.where(eq(receipts.key, operation.idempotencyKey ?? ""));
 	const acquired = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const blocker = context.database.transaction(async (tx) => {
@@ -239,7 +235,11 @@ test("idempotency expiry is evaluated after waiting for its command lock", async
 		},
 	);
 	try {
-		await Bun.sleep(300);
+		await context.fixture.waitForBlockedQuery("%pg_advisory_xact_lock%");
+		await context.database.orm
+			.update(receipts)
+			.set({ expiresAt: sql`clock_timestamp()` })
+			.where(eq(receipts.key, operation.idempotencyKey ?? ""));
 	} finally {
 		release.resolve();
 		await blocker;
@@ -269,16 +269,16 @@ test("counter adjustments use database time after waiting for the licence lock",
 		await release.promise;
 	});
 	await acquired.promise;
-	await context.database.orm
-		.update(meters)
-		.set({ value: "5", nextResetAt: new Date(Date.now() + 150) })
-		.where(eq(meters.licenseId, issued.data.id));
 	const adjustment = context.licenses.adjust(
 		{ ids: [issued.data.id], name: "uses", action: "increment", value: "1" },
 		context.operation(),
 	);
 	try {
-		await Bun.sleep(250);
+		await context.fixture.waitForBlockedQuery("%licenses%for update%");
+		await context.database.orm
+			.update(meters)
+			.set({ value: "5", nextResetAt: sql`clock_timestamp()` })
+			.where(eq(meters.licenseId, issued.data.id));
 	} finally {
 		release.resolve();
 		await blocker;

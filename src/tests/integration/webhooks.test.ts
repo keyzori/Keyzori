@@ -596,7 +596,7 @@ test("settlement rechecks lease expiry after waiting for an unchanged locked row
 	const { worker, claim } = await queuedClaim();
 	await context.database.orm
 		.update(deliveries)
-		.set({ leaseUntil: new Date(Date.now() + 1000) })
+		.set({ leaseUntil: sql`clock_timestamp() + interval '1 second'` })
 		.where(eq(deliveries.id, claim.id));
 	const locked = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -612,22 +612,13 @@ test("settlement rechecks lease expiry after waiting for an unchanged locked row
 	await locked.promise;
 	const settling = probe(worker).settle(claim, { status: 204, error: null });
 	try {
-		const deadline = Date.now() + 700;
-		let waiting = false;
-		while (Date.now() < deadline) {
-			const [row] = await context.database.orm
-				.select({
-					waiting: sql<boolean>`exists(select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like '%webhook_deliveries%')`,
-				})
-				.from(sql`(values(1)) as fixture`);
-			if (row?.waiting) {
-				waiting = true;
-				break;
-			}
-			await Bun.sleep(5);
-		}
-		expect(waiting).toBe(true);
-		await Bun.sleep(1050);
+		await context.fixture.waitForBlockedQuery(
+			"%webhook_deliveries%for update%",
+		);
+		const [observed] = await context.database
+			.client`select lease_until > clock_timestamp() as unexpired,
+			pg_sleep_until(lease_until + interval '5 milliseconds') from webhook_deliveries where id = ${claim.id}`;
+		expect(observed?.unexpired).toBe(true);
 		release.resolve();
 		await Promise.all([holder, settling]);
 		const [current] = await context.database.orm.select().from(deliveries);
