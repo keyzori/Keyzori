@@ -8,6 +8,15 @@ Use the exact [Bun pin](../CONTRIBUTING.md), PostgreSQL 17+ and Redis. From the 
 
 For Compose, set `KZ_MASTER_KEY`, `KZ_POSTGRES_PASSWORD`, `KZ_SERVER_DATABASE_PASSWORD`, and `KZ_MIGRATION_DATABASE_PASSWORD`. Use independent random 32-byte values encoded as 64 hexadecimal characters for each database password; Compose inserts them into connection URLs.
 
+If PostgreSQL initialisation was interrupted, keep the volume and rerun role setup with the intended Compose passwords. Stop the application first, take a backup and run the following from the Compose directory. The bootstrap updates the two Compose login roles, schema ownership and default privileges in one transaction. It preserves existing rows and relation grants.
+
+```sh
+docker compose stop server migrate
+docker compose up -d postgres
+docker compose exec -T postgres sh /docker-entrypoint-initdb.d/01-roles.sh
+docker compose up -d
+```
+
 For a released V3 image, set `KZ_IMAGE` to its registry digest or `KZ_VERSION` to its published tag:
 
 ```sh

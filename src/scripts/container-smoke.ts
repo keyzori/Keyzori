@@ -119,25 +119,26 @@ try {
 			? port
 			: (await docker(["port", name, "6284/tcp"])).output.split(":").at(-1);
 	const origin = new URL(`http://127.0.0.1:${boundPort}`);
-	let ready = false;
-	for (let attempt = 0; attempt < 150; attempt++) {
-		try {
-			if (
-				(
-					await fetch(new URL("/health", origin), {
-						signal: AbortSignal.timeout(300),
-					})
-				).ok
-			) {
-				ready = true;
-				break;
-			}
-		} catch {
-			// A refused connection is expected until startup completes; the loop is bounded.
-		}
-		await Bun.sleep(100);
+	const readiness = Date.now() + 90000;
+	for (;;) {
+		const { output: status } = await docker([
+			"inspect",
+			"--format",
+			"{{if .State.Health}}{{.State.Health.Status}}{{end}}",
+			name,
+		]);
+		if (status === "healthy") break;
+		assert.equal(
+			status,
+			"starting",
+			"Server image must supply a working healthcheck",
+		);
+		assert.ok(
+			Date.now() < readiness,
+			"Container healthcheck did not become ready",
+		);
+		await Bun.sleep(500);
 	}
-	assert.ok(ready, "Container did not become ready");
 	assert.equal(
 		(await docker(["inspect", "--format", "{{.Config.User}}", name])).output,
 		"65532:65532",

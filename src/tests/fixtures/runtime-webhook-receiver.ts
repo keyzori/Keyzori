@@ -25,6 +25,12 @@ for (const [name, port] of [
 			cert: Bun.file(`${directory}/${name}.pem`),
 		},
 		fetch: async (request) => {
+			const path = new URL(request.url).pathname;
+			if (
+				path === "/tls-ready" &&
+				request.headers.get("authorization") === `Bearer ${token}`
+			)
+				return new Response(null, { status: 204 });
 			const body = await request.text();
 			const deliveryId = request.headers.get("x-keyzori-delivery-id") ?? "";
 			const eventId = request.headers.get("x-keyzori-event-id") ?? "";
@@ -48,7 +54,6 @@ for (const [name, port] of [
 					"id" in payload &&
 					payload.id === eventId,
 				);
-			const path = new URL(request.url).pathname;
 			calls.push({ path, valid, deliveryId, eventId });
 			if (!valid) return new Response(null, { status: 401 });
 			if (path === "/redirect")

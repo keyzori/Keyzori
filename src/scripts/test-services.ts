@@ -335,6 +335,13 @@ export class TestServices {
 		} catch (error) {
 			failures.push(error);
 		} finally {
+			try {
+				// The POSIX group can still contain descendants after its leader exits.
+				if (child && process.platform !== "win32")
+					signalOwned(child, "SIGKILL");
+			} catch (error) {
+				failures.push(error);
+			}
 			clearTimeout(deadline);
 			clearTimeout(killTimer);
 			process.removeListener("SIGINT", interrupt);
