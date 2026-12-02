@@ -103,12 +103,15 @@ export class LicenseView {
 	async validation(tx: $Transaction, row: $License, now: Date) {
 		const { notes: _groupNotes, ...groupColumns } = getColumns(groups);
 		const { notes: _userNotes, ...userColumns } = getColumns(users);
-		const [related] = await tx
-			.select({ group: groupColumns, user: userColumns })
-			.from(licenses)
-			.leftJoin(groups, eq(groups.id, licenses.groupId))
-			.leftJoin(users, eq(users.id, licenses.userId))
-			.where(eq(licenses.id, row.id));
+		const [related] =
+			row.groupId || row.userId
+				? await tx
+						.select({ group: groupColumns, user: userColumns })
+						.from(licenses)
+						.leftJoin(groups, eq(groups.id, licenses.groupId))
+						.leftJoin(users, eq(users.id, licenses.userId))
+						.where(eq(licenses.id, row.id))
+				: [];
 		const group = related?.group;
 		const user = related?.user;
 		const counters = await tx
