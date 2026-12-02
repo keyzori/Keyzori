@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { command } from "../../scripts/command";
 import { RuntimeContract } from "../fixtures/RuntimeContract";
 import { TestHttp } from "../fixtures/TestHttp";
@@ -22,10 +22,17 @@ test("the standalone app grants, denies and reports an outage with distinct exit
 		expect(typeof licence.credential).toBe("string");
 		const credential = String(licence.credential);
 		await client.envelope("/licenses/enable", "POST", { ids: [licence.id] });
-		expect(await check(credential)).toMatchObject({
-			code: 0,
-			output: "Access granted",
-		});
+		const transactions = spyOn(http.services.database, "transaction");
+		try {
+			expect(await check(credential)).toMatchObject({
+				code: 0,
+				output: "Access granted",
+			});
+			// Direct IPv4 traffic needs at most admission settings and the licence decision.
+			expect(transactions.mock.calls.length).toBeLessThanOrEqual(2);
+		} finally {
+			transactions.mockRestore();
+		}
 		await client.envelope("/licenses/disable", "POST", { ids: [licence.id] });
 		expect(await check(credential)).toMatchObject({
 			code: 1,

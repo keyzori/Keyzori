@@ -110,6 +110,8 @@ test("page metadata reports configured defaults and explicit request limits", as
 			"/users",
 			"/api-keys",
 			"/webhooks",
+			"/webhooks/deliveries",
+			"/audits",
 		]) {
 			const defaults = await context.request(path);
 			expect(defaults.status, path).toBe(200);
