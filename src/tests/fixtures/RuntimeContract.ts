@@ -167,8 +167,11 @@ export class RuntimeContract {
 		);
 		assert.equal(valid.valid, true);
 		const view = record(valid.license);
-		assert.deepEqual(view.hardwareIds, ["smoke-device"]);
-		assert.deepEqual(view.registeredIps, ["203.0.113.7"]);
+		for (const field of ["hardwareIds", "registeredIps", "allowedIps"])
+			assert.equal(Object.hasOwn(view, field), false);
+		const detail = await this.data(`/licenses/${license.id}`);
+		assert.deepEqual(detail.hardwareIds, ["smoke-device"]);
+		assert.deepEqual(detail.registeredIps, ["203.0.113.7"]);
 		for (const projected of [view, record(view.group), record(view.user)])
 			assert.equal("notes" in projected, false);
 		assert.equal(entries(view.meters)[0]?.value, "0");
