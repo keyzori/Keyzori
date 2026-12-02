@@ -346,6 +346,27 @@ export class MeterService {
 		now: Date,
 	) {
 		const requested = this.validateUsage(rows, usage, now);
+		const result = await this.increment(tx, requested);
+		const entries: $UsageEntry[] = [];
+		for (const { row, delta } of requested)
+			entries.push(
+				await this.appliedEntry(
+					tx,
+					row,
+					delta,
+					result.get(row.id),
+					evidence,
+					now,
+				),
+			);
+		return entries;
+	}
+
+	/** Each guard applies to one counter. Callers decide whether a failed guard rolls back its siblings. */
+	async increment(
+		tx: $Transaction,
+		requested: { row: $Meter; delta: string }[],
+	) {
 		const inputs = sql.join(
 			requested.map(
 				({ row, delta }) =>
@@ -371,35 +392,40 @@ export class MeterService {
 				value: meters.value,
 				reached: sql<boolean | null>`${meters.value} = ${meters.limit}`,
 			});
-		const result = new Map(updated.map((meter) => [meter.id, meter]));
-		const entries: $UsageEntry[] = [];
-		for (const { row, delta } of requested) {
-			const changed = result.get(row.id);
-			if (!changed)
-				throw new HttpError("CONFLICT", {
-					usage: `Counter ${row.name} would exceed its limit or numeric range`,
-				});
-			entries.push({
-				...this.identity(row),
-				name: row.name,
-				delta,
-				before: this.decimal.value(row.value, row.precision),
-				after: this.decimal.value(changed.value, row.precision),
-				limit:
-					row.limit === null
-						? null
-						: this.decimal.value(row.limit, row.precision),
+		return new Map(updated.map((meter) => [meter.id, meter]));
+	}
+
+	async appliedEntry(
+		tx: $Transaction,
+		row: $Meter,
+		delta: string,
+		changed: { value: string; reached: boolean | null } | undefined,
+		evidence: $AuditInput,
+		now: Date,
+	): Promise<$UsageEntry> {
+		if (!changed)
+			throw new HttpError("CONFLICT", {
+				usage: `Counter ${row.name} would exceed its limit or numeric range`,
 			});
-			if (changed.reached && row.limit !== null)
-				await this.limitEvent(
-					tx,
-					{ ...row, value: changed.value },
-					row.limit,
-					evidence,
-					now,
-				);
-		}
-		return entries;
+		if (changed.reached && row.limit !== null)
+			await this.limitEvent(
+				tx,
+				{ ...row, value: changed.value },
+				row.limit,
+				evidence,
+				now,
+			);
+		return {
+			...this.identity(row),
+			name: row.name,
+			delta,
+			before: this.decimal.value(row.value, row.precision),
+			after: this.decimal.value(changed.value, row.precision),
+			limit:
+				row.limit === null
+					? null
+					: this.decimal.value(row.limit, row.precision),
+		};
 	}
 
 	async adjust(

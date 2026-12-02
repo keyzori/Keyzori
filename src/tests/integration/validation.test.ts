@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { NoopLogger, type Logger } from "drizzle-orm/logger";
 import { TestContext } from "../fixtures/TestContext";
 import { meters } from "../../core/database/schema/meters";
@@ -7,6 +7,10 @@ import { licenses } from "../../core/database/schema/licenses";
 import { receipts } from "../../core/database/schema/receipts";
 import { usageOperations } from "../../core/database/schema/usageOperations";
 import { KeyGenerator } from "../../core/security/KeyGenerator";
+import { Database } from "../../core/database/Database";
+import { Eligibility } from "../../plugins/validate/Eligibility";
+import { ValidationReader } from "../../plugins/validate/ValidationReader";
+import { LicenseView } from "../../plugins/licenses/LicenseView";
 import type { $ValidationCode } from "../../types/validation";
 
 const context = new TestContext();
@@ -41,7 +45,7 @@ test("validation reads current policy and meter balances together after locking 
 		expect(result.data.valid).toBe(true);
 		expect(result.data.license?.meters[0]?.limit).toBe("10");
 		expect(statements).toHaveLength(2);
-		expect(statements[0]).toContain("for share");
+		expect(statements[0]).toContain("for share skip locked");
 		expect(statements[1]).toContain('"settings"');
 		expect(statements[1]).toContain('"license_meters"');
 	} finally {
@@ -202,6 +206,64 @@ test("a locked credential shares one waiter and leaves other validations and dea
 	}
 	expect(
 		(await Promise.all(pending)).every((result) => result.data.valid),
+	).toBe(true);
+});
+
+test("distinct locked credentials leave pool capacity for unrelated validation", async () => {
+	const busy = await Promise.all(Array.from({ length: 5 }, () => active()));
+	const other = await active();
+	const database = new Database(context.fixture.url, 3);
+	const reader = new ValidationReader(
+		database,
+		new Eligibility(context.settings, context.ip),
+		new LicenseView(context.meters),
+	);
+	const held = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const writer = context.database.orm.transaction(async (tx) => {
+		await tx
+			.select({ id: licenses.id })
+			.from(licenses)
+			.where(
+				inArray(
+					licenses.id,
+					busy.map(({ data }) => data.id),
+				),
+			)
+			.for("update");
+		held.resolve();
+		await release.promise;
+	});
+	await held.promise;
+	const read = (license: string, until: number) =>
+		reader.read({ license }, "127.0.0.1", until);
+	const pending = Promise.allSettled(
+		busy.map(({ credential }) => read(credential, Date.now() + 4500)),
+	);
+	try {
+		await context.fixture.waitForBlockedQuery('%from "licenses"%for share%');
+		const short = expect(
+			read(busy[4]!.credential, Date.now() + 200),
+		).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+		expect((await read(other.credential, Date.now() + 800)).data.valid).toBe(
+			true,
+		);
+		await short;
+		const [locks] = await context.database
+			.client`select count(*)::int as waiters from pg_stat_activity
+			where datname = current_database() and wait_event_type = 'Lock'
+			and query like '%from "licenses"%for share%'`;
+		expect(locks?.waiters).toBeLessThan(database.poolSize);
+	} finally {
+		release.resolve();
+		await writer;
+		await pending;
+		await database.close();
+	}
+	expect(
+		(await pending).every(
+			(row) => row.status === "fulfilled" && row.value.data.valid,
+		),
 	).toBe(true);
 });
 

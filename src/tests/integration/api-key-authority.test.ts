@@ -79,6 +79,33 @@ test("new API keys have no authority and cannot elevate themselves", async () =>
 	).rejects.toMatchObject({ code: "FORBIDDEN" });
 });
 
+test("a batched key lookup verifies each caller's secret and returns separate grants", async () => {
+	const issued = await key();
+	await context.apiKeys.update(
+		{
+			ids: [issued.data.id],
+			changes: { scopes: ["licenses:read"], allGroups: true },
+		},
+		context.operation(),
+	);
+	const valid = `Bearer ${issued.credential}`;
+	await context.auth.authenticate(valid);
+	const wrong = new KeyGenerator().api(issued.data.id).credential;
+	const [first, invalid, second] = await Promise.allSettled([
+		context.auth.authenticate(valid),
+		context.auth.authenticate(`Bearer ${wrong}`),
+		context.auth.authenticate(valid),
+	]);
+	expect(invalid).toMatchObject({
+		status: "rejected",
+		reason: { code: "UNAUTHORIZED" },
+	});
+	if (first.status !== "fulfilled" || second.status !== "fulfilled")
+		throw new Error("Concurrent valid credentials must authenticate");
+	expect(first.value.scopes).not.toBe(second.value.scopes);
+	expect(second.value.scopes).toEqual(["licenses:read"]);
+});
+
 test("grant revocation waits for an authorized mutation and rejects later work from the admitted principal", async () => {
 	const issued = await key();
 	await context.apiKeys.update(

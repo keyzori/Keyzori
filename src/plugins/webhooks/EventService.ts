@@ -122,6 +122,38 @@ export class EventService {
 		authority: $EventAuthority = {},
 		writes: WithSubquery[] = [],
 	) {
+		const row = await this.prepare(tx, event, input, now, authority);
+		const [stored] = await this.append(tx, [row], writes);
+		if (!stored) throw new Error("Event revision missing");
+		return stored;
+	}
+
+	/** All resources must be distinct and locked in licence order by the caller. */
+	async consumed(
+		tx: $Transaction,
+		operations: {
+			licenseId: string;
+			groupId: string | null;
+			operationId: string;
+			now: Date;
+		}[],
+		writes: WithSubquery[],
+	) {
+		const rows = await Promise.all(
+			operations.map(({ now, ...data }) =>
+				this.prepare(tx, "usage.consumed", data, now, {}),
+			),
+		);
+		await this.append(tx, rows, writes);
+	}
+
+	private async prepare(
+		tx: $Transaction,
+		event: $WebhookEvent,
+		input: unknown,
+		now: Date,
+		authority: $EventAuthority,
+	) {
 		if (!input || typeof input !== "object" || Array.isArray(input))
 			throw new Error("Invalid event data");
 		const data = { ...input };
@@ -182,69 +214,93 @@ export class EventService {
 			createdAt: now.toISOString(),
 		});
 		const resource = resourceOf(validated);
-		// Read the locked revision as the source row of the event INSERT.
-		// Its ordinal is allocated only after the resource upsert has completed.
+		const payload = { ...validated, resource: { ...resource, revision: "1" } };
+		return {
+			id,
+			event,
+			payload,
+			resource,
+			group_id: "groupId" in validated.data ? validated.data.groupId : null,
+			required_groups: requiredGroupIds,
+			requires_all: authority.requiresAllGroups ?? false,
+			global_event:
+				!scoped || (event === "validation.failed" && licenseId == null),
+			created_at: now.toISOString(),
+			// Subtract the placeholder digit. Check the actual revision length in SQL.
+			base_bytes: Buffer.byteLength(JSON.stringify(payload)) - 1,
+		};
+	}
+
+	private async append(
+		tx: $Transaction,
+		rows: Awaited<ReturnType<EventService["prepare"]>>[],
+		writes: WithSubquery[],
+	) {
+		const input = tx.$with("event_input", {}).as(sql`
+			select * from jsonb_to_recordset(${JSON.stringify(rows)}::text::jsonb) as e(
+				id uuid, event text, group_id uuid, required_groups uuid[], requires_all boolean,
+				global_event boolean, payload jsonb, resource jsonb, created_at timestamptz, base_bytes integer
+			)`);
 		const version = tx.$with("event_version").as(
 			tx
 				.insert(eventResources)
-				.values({ ...resource, revision: 1n })
+				.values(
+					rows
+						.map(({ resource }) => ({ ...resource, revision: 1n }))
+						.sort(
+							(a, b) =>
+								a.type.localeCompare(b.type) || a.id.localeCompare(b.id),
+						),
+				)
 				.onConflictDoUpdate({
 					target: [eventResources.type, eventResources.id],
 					set: { revision: sql`${eventResources.revision} + 1` },
 				})
-				.returning({ revision: eventResources.revision }),
+				.returning({
+					type: eventResources.type,
+					id: eventResources.id,
+					revision: eventResources.revision,
+				}),
 		);
-		const envelope = { ...validated, resource: { ...resource, revision: "1" } };
-		const encoded = JSON.stringify(envelope);
-		const bytes = Buffer.byteLength(encoded);
-		// A positive bigint revision has at most 19 digits. Near the budget,
-		// evaluate its exact length before inserting the envelope.
-		const withinBudget =
-			bytes + 18 > 32768
-				? sql`${bytes - 1}::integer + length(${version.revision}::text) <= 32768`
-				: undefined;
-		const [stored] = await tx
-			.with(...writes, version)
-			.insert(activityEvents)
-			.select(
-				tx
-					.select({
-						id: sql`${id}::uuid`.as("id"),
-						event: sql`${event}::text`.as("event"),
-						groupId:
-							sql`${"groupId" in validated.data ? validated.data.groupId : null}::uuid`.as(
-								"groupId",
-							),
-						requiredGroupIds:
-							sql`array(select jsonb_array_elements_text(${JSON.stringify(requiredGroupIds)}::text::jsonb)::uuid)`.as(
-								"requiredGroupIds",
-							),
-						requiresAllGroups:
-							sql`${authority.requiresAllGroups ?? false}::boolean`.as(
-								"requiresAllGroups",
-							),
-						global:
-							sql`${!scoped || (event === "validation.failed" && licenseId == null)}::boolean`.as(
-								"global",
-							),
-						payload:
-							sql`jsonb_set(${encoded}::text::jsonb, '{resource,revision}', to_jsonb(${version.revision}::text))`.as(
-								"payload",
-							),
-						resourceType: sql`${resource.type}::text`.as("resourceType"),
-						resourceId: sql`${resource.id}::text`.as("resourceId"),
-						resourceRevision: version.revision,
-						createdAt: sql`${now.toISOString()}::timestamptz`.as("createdAt"),
-					})
-					.from(version)
-					.where(withinBudget),
+		// The locked revision is the source of each INSERT. Its ordinal can only
+		// be allocated after the resource's predecessor has committed.
+		const inserted = await tx
+			.with(...writes, input, version)
+			.insert(
+				activityEvents,
+				"id",
+				"event",
+				"groupId",
+				"requiredGroupIds",
+				"requiresAllGroups",
+				"global",
+				"payload",
+				"resourceType",
+				"resourceId",
+				"resourceRevision",
+				"createdAt",
 			)
-			.returning({ revision: activityEvents.resourceRevision });
-		if (!stored) throw new Error("Event payload exceeds budget");
-		const payload = readEventEnvelope({
-			...envelope,
-			resource: { ...resource, revision: String(stored.revision) },
+			.select(
+				sql`select e.id, e.event, e.group_id, e.required_groups, e.requires_all, e.global_event,
+				jsonb_set(e.payload, '{resource,revision}', to_jsonb(v.revision::text)),
+				v.type, v.id, v.revision, e.created_at
+				from ${input} e join ${version} v on v.type = e.resource->>'type' and v.id = e.resource->>'id'
+				where e.base_bytes + length(v.revision::text) <= 32768`,
+			)
+			.returning({
+				id: activityEvents.id,
+				revision: activityEvents.resourceRevision,
+			});
+		const revisions = new Map(
+			inserted.map(({ id, revision }) => [id, revision]),
+		);
+		return rows.map(({ id, payload, resource }) => {
+			const revision = revisions.get(id);
+			if (!revision) throw new Error("Event payload exceeds budget");
+			return readEventEnvelope({
+				...payload,
+				resource: { ...resource, revision: String(revision) },
+			});
 		});
-		return payload;
 	}
 }

@@ -12,6 +12,7 @@ type Reader<K, V> = {
 export class ReadBatch<K, V> {
 	private pending: Reader<K, V>[] = [];
 	private flushTimer?: ReturnType<typeof setTimeout>;
+	private active = 0;
 
 	constructor(
 		private readonly lookup: (keys: K[], deadline: number) => Promise<V[]>,
@@ -27,20 +28,27 @@ export class ReadBatch<K, V> {
 				remaining,
 			);
 			this.pending.push({ key, deadline, resolve, reject, timer });
-			if (this.pending.length === 32) void this.flush();
-			else this.flushTimer ??= setTimeout(() => void this.flush(), 1);
+			this.schedule();
 		});
+	}
+
+	private schedule() {
+		// When the pool is busy, collect later arrivals for the next snapshot
+		// instead of filling the reservation queue with nearly empty batches.
+		if (this.active >= 2 || !this.pending.length) return;
+		if (this.pending.length >= 32) void this.flush();
+		else this.flushTimer ??= setTimeout(() => void this.flush(), 1);
 	}
 
 	private async flush() {
 		clearTimeout(this.flushTimer);
 		this.flushTimer = undefined;
-		const batch = this.pending;
-		this.pending = [];
+		const batch = this.pending.splice(0, 32);
 		const now = Date.now();
 		const readers = batch.filter((reader) => reader.deadline > now);
-		if (!readers.length) return;
+		this.active++;
 		try {
+			if (!readers.length) return;
 			const values = await this.lookup(
 				readers.map((reader) => reader.key),
 				Math.max(...readers.map((reader) => reader.deadline)),
@@ -57,6 +65,8 @@ export class ReadBatch<K, V> {
 			for (const reader of readers) reader.reject(error);
 		} finally {
 			for (const reader of readers) clearTimeout(reader.timer);
+			this.active--;
+			this.schedule();
 		}
 	}
 }

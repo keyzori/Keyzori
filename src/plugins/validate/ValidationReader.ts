@@ -19,7 +19,7 @@ type Lookup = {
 	hash: string;
 	input: Omit<$ValidationInput, "license">;
 	clientIp: string;
-	deadlineAt?: number;
+	deadlineAt: number;
 };
 
 type Result = {
@@ -40,12 +40,18 @@ export class ValidationReader {
 		(lookups, deadline) => this.batch(lookups, deadline),
 	);
 	private readonly blocked = new Map<string, Promise<void>>();
+	private readonly pendingFallbacks = new Set<() => void>();
+	private activeFallbacks = 0;
+	private readonly fallbackLimit;
 
 	constructor(
 		private readonly database: Database,
 		private readonly eligibility: Eligibility,
 		private readonly view: LicenseView,
-	) {}
+	) {
+		// Leave connections available for ordinary validation batches and other requests.
+		this.fallbackLimit = Math.max(1, Math.floor(database.poolSize / 3));
+	}
 
 	async read(
 		{ license, ...input }: $ValidationInput,
@@ -60,7 +66,7 @@ export class ValidationReader {
 		};
 		for (;;) {
 			const outcome = await this.batches.get(lookup, deadlineAt);
-			if (outcome === "isolated") return this.single(lookup);
+			if (outcome === "isolated") return this.fallback(lookup);
 			if (outcome !== "busy") {
 				if ("error" in outcome) throw outcome.error;
 				return outcome;
@@ -78,7 +84,7 @@ export class ValidationReader {
 	}
 
 	private waitingRead(lookup: Lookup) {
-		const pending = this.single(lookup);
+		const pending = this.fallback(lookup);
 		const clear = () => {
 			this.blocked.delete(lookup.hash);
 		};
@@ -105,6 +111,34 @@ export class ValidationReader {
 		}
 	}
 
+	private async fallback(lookup: Lookup) {
+		const remaining = lookup.deadlineAt - Date.now();
+		if (remaining <= 0) throw new DatabaseFailure("TIMEOUT");
+		if (this.activeFallbacks < this.fallbackLimit) this.activeFallbacks++;
+		else {
+			await new Promise<void>((resolve, reject) => {
+				const admit = () => {
+					clearTimeout(timer);
+					resolve();
+				};
+				const timer = setTimeout(() => {
+					this.pendingFallbacks.delete(admit);
+					reject(new DatabaseFailure("TIMEOUT"));
+				}, remaining);
+				this.pendingFallbacks.add(admit);
+			});
+		}
+		try {
+			return await this.single(lookup);
+		} finally {
+			const next = this.pendingFallbacks.values().next().value;
+			if (next) {
+				this.pendingFallbacks.delete(next);
+				next();
+			} else this.activeFallbacks--;
+		}
+	}
+
 	private single(lookup: Lookup) {
 		return this.database.transaction(
 			async (tx) => {
@@ -127,11 +161,6 @@ export class ValidationReader {
 	}
 
 	private async batch(lookups: Lookup[], deadline: number): Promise<Outcome[]> {
-		const first = lookups[0];
-		if (lookups.length === 1 && first) {
-			if (this.blocked.has(first.hash)) return ["busy"];
-			return [await this.waitingRead(first)];
-		}
 		return this.database.transaction(
 			async (tx) => {
 				const hashes = [...new Set(lookups.map((lookup) => lookup.hash))];

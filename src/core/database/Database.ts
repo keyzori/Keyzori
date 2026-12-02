@@ -26,7 +26,7 @@ export class Database {
 	private readonly codecs;
 	constructor(
 		url: string,
-		poolSize = 10,
+		readonly poolSize = 10,
 		private readonly metrics?: Metrics,
 	) {
 		this.client = new SQL(url, {

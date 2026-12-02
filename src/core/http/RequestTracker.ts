@@ -12,6 +12,7 @@ export class RequestTracker {
 			clock: number;
 			finished: boolean;
 			lane?: AdmissionLane;
+			operation: ReturnType<typeof operationFor>;
 		}
 	>();
 	private readonly admitted = { live: 0, runtime: 0, control: 0 };
@@ -38,13 +39,9 @@ export class RequestTracker {
 			} finally {
 				// A disconnect is not the end of in-flight work. Settle only after
 				// the actual handler has returned, including on a rejected upgrade.
-				const route = operationFor(
-					request.method,
-					new URL(request.url).pathname,
-				);
 				this.finish(
 					request,
-					route?.path ?? "unmatched",
+					this.operation(request)?.path ?? "unmatched",
 					status !== 101 && request.signal.aborted ? 499 : status,
 				);
 			}
@@ -63,10 +60,14 @@ export class RequestTracker {
 			context: entry,
 			clock: performance.now(),
 			finished: false,
+			operation: operationFor(request.method, new URL(request.url).pathname),
 		});
 		this.active++;
 		this.metrics?.start();
 		return entry;
+	}
+	operation(request: Request) {
+		return this.requests.get(request)?.operation;
 	}
 	/** Count only requests that acquired a slot. Release them in the outer fetch. */
 	acquire(

@@ -465,6 +465,127 @@ test("multi-counter consumption updates the balances together and appends its ev
 	).toEqual(["meter.limit_reached", "usage.consumed"]);
 });
 
+test("grouped consumes isolate a locked licence, an invalid increment and a replay from fresh charges", async () => {
+	const group = await context.groups.create(
+		{ name: "Grouped charges" },
+		context.operation(),
+	);
+	await context.groups.enable({ ids: [group.data.id] }, context.operation());
+	const key = await context.apiKeys.create(
+		{ name: "Grouped charge producer" },
+		context.operation(),
+	);
+	await context.apiKeys.update(
+		{
+			ids: [key.data.id],
+			changes: { scopes: ["usage:consume"], groupIds: [group.data.id] },
+		},
+		context.operation(),
+	);
+	await context.apiKeys.enable({ ids: [key.data.id] }, context.operation());
+	const principal = await context.auth.authenticate(`Bearer ${key.credential}`);
+	const issued = await Promise.all(
+		Array.from({ length: 7 }, (_, index) =>
+			context.licenses.create(
+				{
+					groupId: group.data.id,
+					meters: {
+						upsert: [
+							{
+								name: "requests",
+								limit: index === 0 ? "1" : index === 5 ? "0" : null,
+							},
+						],
+					},
+				},
+				context.operation(),
+			),
+		),
+	);
+	const ids = issued.map((key) => key.data.id);
+	await context.licenses.enable({ ids }, context.operation());
+	const operations = ids.map(() => ({ ...context.operation(), principal }));
+	operations[6]!.deadlineAt = Date.now() - 1;
+	const charge = (index: number, delta = "1") =>
+		context.licenses.consume(
+			{ licenseId: ids[index]!, usage: { requests: delta } },
+			operations[index]!,
+		);
+	const previous = await charge(2);
+	const held = Promise.withResolvers<void>(),
+		release = Promise.withResolvers<void>();
+	const blocker = context.database.transaction(async (tx) => {
+		await tx
+			.select({ id: licenses.id })
+			.from(licenses)
+			.where(eq(licenses.id, ids[4]!))
+			.for("update");
+		held.resolve();
+		await release.promise;
+	});
+	await held.promise;
+	const statements: string[] = [];
+	const logger: Logger = NoopLogger.prototype;
+	const spy = spyOn(logger, "logQuery").mockImplementation((query) => {
+		statements.push(query);
+	});
+	let hot: ReturnType<typeof charge> | undefined;
+	try {
+		const first = charge(0),
+			second = charge(1),
+			replay = charge(2),
+			invalid = charge(3, "0");
+		const rejected = expect(invalid).rejects.toMatchObject({
+			code: "INVALID_REQUEST",
+		});
+		hot = charge(4);
+		const exhausted = expect(charge(5)).rejects.toMatchObject({
+			code: "CONFLICT",
+		});
+		const expired = expect(charge(6)).rejects.toMatchObject({
+			code: "SERVICE_UNAVAILABLE",
+		});
+		const accepted = await Promise.all([first, second, replay]);
+		await Promise.all([rejected, exhausted, expired]);
+		expect(accepted.map((r) => r.data.replayed)).toEqual([false, false, true]);
+		expect(accepted[2]?.data.id).toBe(previous.data.id);
+		expect(
+			statements.filter((q) => q.includes('update "license_meters"')),
+		).toHaveLength(1);
+		expect(
+			statements.filter((q) => q.includes('insert into "usage_operations"')),
+		).toHaveLength(1);
+		expect(statements.some((q) => q.includes("skip locked"))).toBe(true);
+	} finally {
+		spy.mockRestore();
+		release.resolve();
+		await blocker;
+	}
+	expect((await hot)?.data.replayed).toBe(false);
+	for (const [index, id] of ids.entries()) {
+		const state = await history(id);
+		const count = index === 3 || index >= 5 ? 0 : 1;
+		expect(state.meters[0]?.value).toBe(String(count));
+		expect(state.usage).toHaveLength(count);
+		expect(
+			state.audits.filter((row) => row.action === "usage.consumed"),
+		).toHaveLength(count);
+		expect(
+			state.events.filter((row) => row.event === "usage.consumed"),
+		).toHaveLength(count);
+		if (index === 0)
+			expect(state.events.slice(-2).map((row) => row.event)).toEqual([
+				"meter.limit_reached",
+				"usage.consumed",
+			]);
+		if (count) {
+			expect(state.usage[0]?.principalId).toBe(principal.id);
+			expect(state.usage[0]?.groupId).toBe(group.data.id);
+			expect(state.usage[0]?.requestId).toBe(operations[index]!.requestId);
+		}
+	}
+});
+
 test("multi-counter rejection rolls back overdue resets, prior increments, crossing events and all evidence", async () => {
 	const issued = await context.licenses.create(
 		{

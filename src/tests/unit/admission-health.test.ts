@@ -98,10 +98,28 @@ test("in-flight admission rejects before JSON parsing, authentication or databas
 			},
 		);
 		expect(rejected.status).toBe(503);
-		expect(await rejected.json()).toMatchObject({
+		const requestId = rejected.headers.get("x-request-id");
+		expect(requestId).toBeTruthy();
+		expect(rejected.headers.get("cache-control")).toBe("no-store");
+		expect(rejected.headers.get("referrer-policy")).toBe("no-referrer");
+		expect(rejected.headers.get("x-content-type-options")).toBe("nosniff");
+		expect(await rejected.json()).toEqual({
 			ok: false,
-			error: { code: "SERVICE_UNAVAILABLE" },
+			data: null,
+			error: {
+				code: "SERVICE_UNAVAILABLE",
+				message: "Required service is unavailable",
+				retryable: true,
+			},
+			meta: { requestId },
 		});
+		const measured = context.services.metrics.text();
+		expect(measured).toContain(
+			'keyzori_admission_rejections_total{reason="capacity"} 1\n',
+		);
+		expect(measured).toContain(
+			'keyzori_http_requests_total{method="POST",route="/licenses",status="503"} 1\n',
+		);
 		expect(context.redis).toHaveBeenCalledTimes(1);
 		expect(context.authenticate).not.toHaveBeenCalled();
 		expect(context.settings).not.toHaveBeenCalled();

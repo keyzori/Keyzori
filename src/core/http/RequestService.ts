@@ -7,7 +7,7 @@ import type { RateLimiter } from "./RateLimiter";
 import type { SettingsService } from "../../plugins/settings/SettingsService";
 import type { $Principal } from "../../types/auth";
 import type { $Operation } from "../../types/operation";
-import { operationFor, type Access } from "./operations";
+import type { Access } from "./operations";
 import type { Metrics, AdmissionFailure } from "../observability/Metrics";
 
 export class RequestService {
@@ -31,14 +31,11 @@ export class RequestService {
 		this.runtimeLimit = maxInFlight - controlReserve;
 	}
 	/** Runs before parsing or database access. Proxies share the direct-peer budget. */
-	async admit(request: Request, peer: string | null) {
+	admit(request: Request, peer: string | null) {
 		const context = this.tracker.begin(request);
 		if (this.tracker.draining) this.unavailable("draining");
 		if (request.url.length > 8192) throw new HttpError("INVALID_REQUEST");
-		const operation = operationFor(
-			request.method,
-			new URL(request.url).pathname,
-		);
+		const operation = this.tracker.operation(request);
 		const live =
 			(request.method === "GET" || request.method === "HEAD") &&
 			operation?.path === "/live";
@@ -49,8 +46,10 @@ export class RequestService {
 		const lane = live ? "live" : runtime ? "runtime" : "control";
 		if (
 			!this.tracker.acquire(request, lane, this.maxInFlight, this.runtimeLimit)
-		)
-			this.unavailable("capacity");
+		) {
+			this.metrics?.admissionFailure("capacity");
+			return false;
+		}
 		if (!peer) this.unavailable("peer_missing");
 		if (
 			Array.from(request.headers).reduce(
@@ -60,7 +59,7 @@ export class RequestService {
 		)
 			throw new HttpError("INVALID_REQUEST");
 		if (live) return;
-		await this.checkLimit(
+		return this.checkLimit(
 			`peer:${peer}`,
 			this.peerRequestsPerMinute,
 			context.deadlineAt,

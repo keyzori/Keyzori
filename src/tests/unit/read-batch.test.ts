@@ -38,3 +38,30 @@ test("one expired reader can leave a blocked batch while another awaits its own 
 	}
 	expect(await other).toBe("b");
 });
+
+test("a slow database coalesces queued readers instead of consuming more pool slots", async () => {
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let active = 0;
+	let peak = 0;
+	const sizes: number[] = [];
+	const reads = new ReadBatch<number, number>(async (keys) => {
+		sizes.push(keys.length);
+		peak = Math.max(peak, ++active);
+		if (active === 2) started.resolve();
+		await release.promise;
+		active--;
+		return keys;
+	});
+	const keys = Array.from({ length: 129 }, (_, i) => i);
+	const work = keys.map((key) => reads.get(key));
+	try {
+		await started.promise;
+		expect(active).toBe(2);
+	} finally {
+		release.resolve();
+	}
+	expect(await Promise.all(work)).toEqual(keys);
+	expect(peak).toBe(2);
+	expect(Math.max(...sizes)).toBeLessThanOrEqual(32);
+});
