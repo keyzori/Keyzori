@@ -103,6 +103,9 @@ try {
 		"ALL",
 		"--security-opt",
 		"no-new-privileges",
+		// Run the image's healthcheck more often while qualifying it.
+		"--health-interval",
+		"5s",
 		...network,
 		...(process.platform === "linux" ? [] : ["-p", "127.0.0.1::6284"]),
 		...environments,
@@ -119,7 +122,6 @@ try {
 			? port
 			: (await docker(["port", name, "6284/tcp"])).output.split(":").at(-1);
 	const origin = new URL(`http://127.0.0.1:${boundPort}`);
-	// Allow two probes at the image's 65-second interval, plus startup margin.
 	const readiness = Date.now() + 150000;
 	for (;;) {
 		const { output: status } = await docker([
