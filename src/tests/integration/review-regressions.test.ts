@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { meters } from "../../core/database/schema/meters";
 import { audits } from "../../core/database/schema/audits";
@@ -6,6 +6,7 @@ import { licenses } from "../../core/database/schema/licenses";
 import { receipts } from "../../core/database/schema/receipts";
 import { activityEvents } from "../../core/database/schema/events";
 import { Replay } from "../../core/security/Replay";
+import { LicenseContext } from "../../plugins/licenses/LicenseContext";
 import { TestContext } from "../fixtures/TestContext";
 
 const context = new TestContext();
@@ -69,6 +70,47 @@ test("licence reads project due balances without resetting or creating audit his
 			.from(audits)
 			.where(eq(audits.targetId, issued.data.id)),
 	).toHaveLength(before.length);
+});
+
+test("administrative licence detail waits for a charge before reading its meter projection", async () => {
+	const issued = await scheduled();
+	const written = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const clock = spyOn(LicenseContext.prototype, "now");
+	const increment = context.meters.increment.bind(context.meters);
+	const gate = spyOn(context.meters, "increment").mockImplementation(
+		async (tx, requested) => {
+			const result = await increment(tx, requested);
+			written.resolve();
+			await release.promise;
+			return result;
+		},
+	);
+	const charge = context.licenses.consume(
+		{ licenseId: issued.data.id, usage: { uses: "3" } },
+		context.operation(),
+	);
+	try {
+		await written.promise;
+		const detail = context.licenses.read(
+			new URLSearchParams({ id: issued.data.id }),
+			context.operation(),
+		);
+		await context.fixture.waitForBlockedQuery("%pg_advisory_xact_lock_shared%");
+		expect(clock).not.toHaveBeenCalled();
+		release.resolve();
+		await charge;
+		expect((await detail).data).toMatchObject({
+			id: issued.data.id,
+			meters: [{ name: "uses", value: "3" }],
+		});
+		expect(clock).toHaveBeenCalledTimes(1);
+	} finally {
+		release.resolve();
+		gate.mockRestore();
+		clock.mockRestore();
+		await charge;
+	}
 });
 
 test("editing a due schedule applies the old reset before disabling that schedule", async () => {

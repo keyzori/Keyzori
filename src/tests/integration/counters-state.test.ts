@@ -595,7 +595,7 @@ test("grouped consumes isolate a locked licence, an invalid increment and a repl
 	}
 });
 
-test("licences skipped behind a short read lock rejoin one guarded update after the reader commits", async () => {
+test("licences skipped during a policy change rejoin one guarded update after it commits", async () => {
 	const issued = await Promise.all(
 		Array.from({ length: 4 }, () =>
 			context.licenses.create(
@@ -613,7 +613,7 @@ test("licences skipped behind a short read lock rejoin one guarded update after 
 			.select({ id: licenses.id })
 			.from(licenses)
 			.where(inArray(licenses.id, ids.slice(0, 2)))
-			.for("share");
+			.for("update");
 		held.resolve();
 		await release.promise;
 	});

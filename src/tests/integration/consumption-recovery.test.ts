@@ -7,6 +7,7 @@ import { usageOperations } from "../../core/database/schema/usageOperations";
 import { audits } from "../../core/database/schema/audits";
 import { activityEvents } from "../../core/database/schema/events";
 import { LicenseService } from "../../plugins/licenses/LicenseService";
+import { MeterService } from "../../plugins/licenses/MeterService";
 import { EventService } from "../../plugins/webhooks/EventService";
 import { TestContext } from "../fixtures/TestContext";
 import { TcpProxy } from "../fixtures/TcpProxy";
@@ -14,6 +15,24 @@ import { TcpProxy } from "../fixtures/TcpProxy";
 const context = new TestContext();
 beforeAll(() => context.start());
 afterAll(() => context.stop());
+
+function replica(
+	database: Database,
+	events = context.events,
+	metering = context.meters,
+) {
+	return new LicenseService(
+		database,
+		context.auth,
+		context.audit,
+		events,
+		context.settings,
+		context.idempotency,
+		metering,
+		context.deletion,
+		context.ip,
+	);
+}
 
 test("recognized transaction conflicts retry complete rolled-back work only", async () => {
 	const operation = context.operation();
@@ -70,17 +89,7 @@ test.each([1, 2])(
 			grouped++;
 			proxy.dropResponses = true;
 		};
-		const service = new LicenseService(
-			database,
-			context.auth,
-			context.audit,
-			events,
-			context.settings,
-			context.idempotency,
-			context.meters,
-			context.deletion,
-			context.ip,
-		);
+		const service = replica(database, events);
 		const deadlineAt = Date.now() + 1500;
 		const jobs = issued.map((key) => ({
 			key,
@@ -169,17 +178,7 @@ test("a blocked licence yields a one-connection pool to an unrelated charge whil
 	if (!hot || !other) throw new Error("Expected both fixture licences");
 	await context.licenses.enable({ ids: [hot, other] }, context.operation());
 	const database = new Database(context.fixture.url, 1);
-	const service = new LicenseService(
-		database,
-		context.auth,
-		context.audit,
-		context.events,
-		context.settings,
-		context.idempotency,
-		context.meters,
-		context.deletion,
-		context.ip,
-	);
+	const service = replica(database);
 	const held = Promise.withResolvers<void>(),
 		release = Promise.withResolvers<void>();
 	const blocker = context.database.transaction(async (tx) => {
@@ -201,7 +200,7 @@ test("a blocked licence yields a one-connection pool to an unrelated charge whil
 		Array.from({ length: 6 }, () => charge(hot, Date.now() + 6000)),
 	);
 	try {
-		await context.fixture.waitForBlockedQuery("%licenses%for update%");
+		await context.fixture.waitForBlockedQuery("%licenses%for share%");
 		const expired = expect(charge(hot, Date.now() + 200)).rejects.toMatchObject(
 			{ code: "SERVICE_UNAVAILABLE" },
 		);
@@ -222,4 +221,117 @@ test("a blocked licence yields a one-connection pool to an unrelated charge whil
 		.from(meters)
 		.where(eq(meters.licenseId, hot));
 	expect(counter?.value).toBe("6");
+});
+
+test("a grouped charge serialises replay, multi-meter spending and detail reads across replicas", async () => {
+	const [first, second, free] = await Promise.all(
+		Array.from({ length: 3 }, async () => {
+			const issued = await context.licenses.create(
+				{
+					meters: {
+						upsert: [{ name: "requests", limit: "1" }, { name: "extra" }],
+					},
+				},
+				context.operation(),
+			);
+			return issued.data.id;
+		}),
+	);
+	if (!first || !second || !free) throw new Error("Missing fixture licences");
+	await context.licenses.enable(
+		{ ids: [first, second, free] },
+		context.operation(),
+	);
+
+	const staged = Promise.withResolvers<void>();
+	const commit = Promise.withResolvers<void>();
+	const events = new EventService();
+	const append = events.consumed.bind(events);
+	events.consumed = async (...args) => {
+		await append(...args);
+		staged.resolve();
+		await commit.promise;
+	};
+	const writer = replica(context.database, events);
+	const database = new Database(context.fixture.url, 4);
+	const metering = new MeterService(context.audit, context.events);
+	const examined: string[] = [];
+	const validate = metering.validateUsage.bind(metering);
+	metering.validateUsage = (...args) => {
+		examined.push(...new Set(args[0].map((row) => row.licenseId)));
+		return validate(...args);
+	};
+	const contender = replica(database, context.events, metering);
+	const attempted = Promise.withResolvers<void>();
+	const transaction = database.idempotentTransaction.bind(database);
+	database.idempotentTransaction = async (work, ...options) => {
+		try {
+			return await transaction(work, ...options);
+		} finally {
+			attempted.resolve();
+		}
+	};
+	const input = (licenseId: string) => ({
+		licenseId,
+		usage: { requests: "1" },
+	});
+	const original = context.operation();
+	const writes = Promise.all([
+		writer.consume(input(first), original),
+		writer.consume(input(second), context.operation()),
+	]);
+	const pending: Promise<unknown>[] = [writes];
+	try {
+		await Promise.race([
+			staged.promise,
+			writes.then(() => {
+				throw new Error("Expected a grouped writer before COMMIT");
+			}),
+		]);
+		const conflict = contender
+			.consume(
+				{ licenseId: second, usage: { requests: "1", extra: "1" } },
+				context.operation(),
+			)
+			.catch((error: unknown) => error);
+		pending.push(conflict);
+		// The multi-meter singleton has completed its first lock attempt.
+		await attempted.promise;
+		const replay = contender.consume(input(first), original);
+		const independent = contender.consume(input(free), context.operation());
+		const detail = contender.read(
+			new URLSearchParams({ id: second }),
+			context.operation(),
+		);
+		pending.push(replay, independent, detail);
+		await context.fixture.waitForBlockedQuery(
+			"%pg_advisory_xact_lock_shared(6285,%",
+		);
+		expect((await independent).data.entries[0]?.after).toBe("1");
+		expect(examined).toEqual([free]);
+
+		commit.resolve();
+		const [accepted, spent] = await writes;
+		expect((await replay).data).toEqual({ ...accepted.data, replayed: true });
+		expect(await conflict).toMatchObject({ code: "CONFLICT" });
+		expect((await detail).data).toMatchObject({
+			id: second,
+			meters: [
+				{ name: "extra", value: "0" },
+				{ name: "requests", value: "1" },
+			],
+		});
+		for (const receipt of [accepted, spent]) {
+			expect(
+				await context.database.orm
+					.select({ id: usageOperations.id })
+					.from(usageOperations)
+					.where(eq(usageOperations.licenseId, receipt.data.licenseId)),
+			).toEqual([{ id: receipt.data.id }]);
+		}
+	} finally {
+		commit.resolve();
+		await Promise.allSettled(pending);
+		await database.close();
+	}
 });

@@ -54,6 +54,57 @@ test("validation reads current policy and meter balances together after locking 
 	}
 });
 
+test.each([1, 2])(
+	"validation reads committed balances during %i in-flight charges",
+	async (count) => {
+		const issued = await Promise.all(
+			Array.from({ length: count }, () => active("10")),
+		);
+		const changed = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const increment = context.meters.increment.bind(context.meters);
+		const pause = spyOn(context.meters, "increment").mockImplementation(
+			async (tx, requested) => {
+				const result = await increment(tx, requested);
+				changed.resolve();
+				await release.promise;
+				return result;
+			},
+		);
+		const charges = Promise.all(
+			issued.map(({ data }) =>
+				context.licenses.consume(
+					{ licenseId: data.id, usage: { requests: "1" } },
+					context.operation(),
+				),
+			),
+		);
+		const balances = () =>
+			Promise.all(
+				issued.map(async ({ credential }) => {
+					const { data } = await context.validation.validate(
+						{ license: credential },
+						{
+							...context.operation(),
+							deadlineAt: Date.now() + 1000,
+						},
+					);
+					expect(data.valid).toBe(true);
+					return data.license?.meters[0]?.value;
+				}),
+			);
+		try {
+			await changed.promise;
+			expect(await balances()).toEqual(issued.map(() => "0"));
+		} finally {
+			release.resolve();
+			pause.mockRestore();
+			await charges;
+		}
+		expect(await balances()).toEqual(issued.map(() => "1"));
+	},
+);
+
 test("both validation statements are dispatched in order while a rotation holds the table lock", async () => {
 	const issued = await active("10");
 	const replacement = Bun.randomUUIDv7();

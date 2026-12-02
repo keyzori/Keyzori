@@ -9,20 +9,18 @@ import type { Database } from "../../core/database/Database";
 import type { IdempotencyService } from "../../core/security/IdempotencyService";
 import type { AuditService } from "../audits/AuditService";
 import type { Eligibility } from "../validate/Eligibility";
-
 import type { EventService } from "../webhooks/EventService";
 import type { LicenseContext } from "./LicenseContext";
 import type { MeterService } from "./MeterService";
 import type { $MeterAdjustment, $UsageConsume } from "../../types/licenses";
 import type { $Operation } from "../../types/operation";
 import type { $Transaction } from "../../types/database";
-
 import {
 	readUsageSnapshots,
 	readUsageSnapshot,
 	type UsageSnapshot,
 } from "./UsageSnapshot";
-export { readUsageSnapshot } from "./UsageSnapshot";
+import { lockCharges } from "./UsageLocks";
 import { ConsumeQueue, type ChargeOutcome } from "./ConsumeQueue";
 import type { $Meter, $UsageEntry } from "../../types/meters";
 import type { $Principal } from "../../types/auth";
@@ -143,13 +141,20 @@ export class LicenseUsage {
 
 	private async singleTransaction(tx: $Transaction, job: Charge) {
 		const { input, operation, key } = job;
-		const targets = this.context.targets(
-			operation,
+		const principal = await this.auth.authorize(
+			tx,
+			operation.principal,
 			"usage:consume",
-			[job.licenseId],
-			{ id: licenses.id },
 		);
-		const principal = await targets.authorize(tx);
+		const [lock] = await lockCharges(
+			tx,
+			[job.licenseId],
+			this.auth.groupFilter(principal, licenses.groupId),
+			false,
+		);
+		if (!lock) throw new Error("Missing licence lock result");
+		if (lock.state === "missing") throw new HttpError("NOT_FOUND");
+		if (lock.state === "skipped") throw new BusyCharge();
 		const snapshot = await readUsageSnapshot(
 			tx,
 			job.licenseId,
@@ -326,22 +331,12 @@ export class LicenseUsage {
 		jobs: Charge[],
 		principal: $Principal,
 	): Promise<ChargeOutcome<Result>[]> {
-		const visible =
-			this.auth.groupFilter(principal, licenses.groupId) ?? sql`true`;
-		const locks = await tx.execute<{
-			id: string;
-			state: "held" | "skipped" | "missing";
-		}>(sql`
-			with requested as (
-				select jsonb_array_elements_text(${JSON.stringify(jobs.map((job) => job.licenseId))}::text::jsonb)::uuid as id
-			), locked as (
-				select ${licenses.id} from ${licenses} join requested on requested.id = ${licenses.id}
-				where ${visible} order by ${licenses.id} for update of ${licenses} skip locked
-			)
-			select requested.id, case when locked.id is not null then 'held'
-				when exists (select 1 from ${licenses} where ${licenses.id} = requested.id and ${visible})
-				then 'skipped' else 'missing' end as state
-			from requested left join locked using (id)`);
+		const locks = await lockCharges(
+			tx,
+			jobs.map((job) => job.licenseId),
+			this.auth.groupFilter(principal, licenses.groupId),
+			true,
+		);
 		const states = new Map(locks.map(({ id, state }) => [id, state]));
 		const lookups = jobs.flatMap((job, slot) =>
 			states.get(job.licenseId) === "held"

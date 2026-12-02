@@ -43,7 +43,7 @@ test("singleton charges respect global and credential permits and an idle creden
 	expect(await Promise.all(charges)).toEqual(["a1", "a2", "a3", "b1", "c1"]);
 });
 
-test("isolated fallbacks acquire permits again and serialize a shared licence across credentials", async () => {
+test("isolated fallbacks acquire permits again and serialise a shared licence across credentials", async () => {
 	const gate = Promise.withResolvers<void>(),
 		atCapacity = Promise.withResolvers<void>();
 	let groups = 0,

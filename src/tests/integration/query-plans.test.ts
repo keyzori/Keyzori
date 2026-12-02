@@ -19,7 +19,7 @@ import { KeyGenerator } from "../../core/security/KeyGenerator";
 import { AuditService } from "../../plugins/audits/AuditService";
 import { LicenseDeletion } from "../../plugins/licenses/LicenseDeletion";
 import { LicenseService } from "../../plugins/licenses/LicenseService";
-import { readUsageSnapshot } from "../../plugins/licenses/LicenseUsage";
+import { readUsageSnapshot } from "../../plugins/licenses/UsageSnapshot";
 import {
 	LicenseView,
 	summaryColumns,

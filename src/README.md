@@ -103,6 +103,8 @@ Lists always return an array in `data` with `meta.page:{limit,nextCursor,hasMore
 
 Liveness probes have one separate admission slot, subject to shutdown and request limits. Within `KZ_MAX_IN_FLIGHT`, validation, validation preflight, licence consumption and unmatched requests leave slots available for other declared operations. The reserve is one slot per 16 places rounded up, capped at eight and sized to leave at least one slot for runtime traffic. Peer and principal rate limits still apply to the corresponding routes.
 
+Each API process has its own admission and PostgreSQL connection budget. When sizing replicas, count the sum of their pools against PostgreSQL's connection limit. Compare successful requests per second, successful p95 latency and publication lag as traffic rises. A higher admission cap allows more requests to wait for the same database capacity.
+
 `GET /health/diagnostics` is master-only and supplies redacted dependency causes. Use `/metrics` for publication lag, webhook backlog and stream pressure; check the observation timestamp before interpreting a zero backlog. Both operator endpoints require normal admission. A failed scrape during dependency loss does not mean the queue is empty.
 
 Run `bun run openapi` to generate `dist/server/openapi.json` from the mounted routes. It describes JSON request bodies, response envelopes, required and conditional scopes, and the signed outbound webhook. It is an offline artifact.
@@ -208,6 +210,8 @@ Example monthly counter:
 ```
 
 Every increment must be positive. All named increments either commit together or fail together; concurrent requests cannot spend the same remaining capacity. Consumption checks current key eligibility, consumption-start instants and registrations, then atomically records counter changes, audit evidence, an integration event and an accepted-usage receipt. `data` includes the operation ID, timestamp, `replayed`, and per-counter before/after/limit values, stable `counterId`, `definitionRevision`, `resetGeneration`, `periodId` and period bounds. A rejection rolls back due-reset writes and every requested counter together.
+
+Charges for the same licence are serialised across API processes. Public validation reads eligibility and all meters from one committed snapshot. A validation that overlaps a charge can see the preceding balance. A validation started after the charge succeeds sees that increment and any later committed changes.
 
 Reuse the same idempotency key and identical body when retrying. Consumption deduplicates permanently by `(licenseId, API-principal ID, idempotency key)` while its accepted-usage ledger is retained. Counter resets and credential rotation do not erase that identity. Changed input conflicts. Current authentication, permissions and key eligibility are still checked on replay, so an earlier acceptance does not grant future authority. Use a different identity for a genuinely new operation. `GET /usage/operations/:id` retrieves accepted historical evidence using `usage:read` and current authority over its retained group context, including after the licence is deleted. If a response was lost, `GET /usage/operations?licenseId=<id>` with the original `Idempotency-Key` looks up the caller's original accepted operation without attempting consumption again.
 
