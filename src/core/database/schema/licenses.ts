@@ -55,7 +55,14 @@ export const licenses = pgTable(
 			table.createdAt,
 			table.id,
 		),
-		index("licenses_expiry_idx").on(table.expiresAt),
+		index("licenses_expiry_idx").on(
+			table.expiresAt.asc().nullsLast(),
+			table.id.asc(),
+		),
+		index("licenses_expiry_desc_idx").on(
+			table.expiresAt.desc().nullsLast(),
+			table.id.desc().nullsFirst(),
+		),
 		index("licenses_created_idx").on(table.createdAt, table.id),
 		index("licenses_updated_idx").on(table.updatedAt, table.id),
 	],

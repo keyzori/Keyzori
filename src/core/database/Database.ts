@@ -2,7 +2,7 @@ import { SQL } from "bun";
 import { drizzle } from "drizzle-orm/bun-sql";
 import { sql } from "drizzle-orm";
 import type { $Transaction } from "../../types/database";
-import { HttpError } from "../http/HttpError";
+import { DatabaseFailure, HttpError } from "../http/HttpError";
 import { Replay } from "../security/Replay";
 import type { Metrics } from "../observability/Metrics";
 
@@ -35,6 +35,7 @@ export class Database {
 			connectionTimeout: 3,
 			idleTimeout: 30,
 			connection: {
+				search_path: "public, pg_temp",
 				statement_timeout: "12000",
 				lock_timeout: "5000",
 				idle_in_transaction_session_timeout: "15000",
@@ -127,8 +128,9 @@ export class Database {
 				await closing;
 			}
 		} catch (error) {
-			if (Date.now() >= deadline || this.unavailable(error))
-				throw new HttpError("SERVICE_UNAVAILABLE");
+			if (Date.now() >= deadline) throw new DatabaseFailure("TIMEOUT");
+			const cause = this.unavailable(error);
+			if (cause) throw new DatabaseFailure(cause);
 			if (error instanceof Replay) this.metrics?.transactionRollback("replay");
 			else if (error instanceof HttpError && error.status < 500)
 				this.metrics?.transactionRollback("expected");
@@ -151,7 +153,7 @@ export class Database {
 	}
 	private remaining(deadlineAt: number) {
 		const remaining = deadlineAt - Date.now();
-		if (remaining <= 0) throw new HttpError("SERVICE_UNAVAILABLE");
+		if (remaining <= 0) throw new DatabaseFailure("TIMEOUT");
 		return remaining;
 	}
 	/** Only callbacks with durable operation identity and no external effects may opt in. */
@@ -186,41 +188,41 @@ export class Database {
 			return true;
 		return "cause" in error && this.retryableConflict(error.cause, depth + 1);
 	}
-	private unavailable(error: unknown, depth = 0): boolean {
-		if (depth > 5 || !error || typeof error !== "object") return false;
-		if ("name" in error && error.name === "TimeoutError") return true;
-		if (
-			"errno" in error &&
-			typeof error.errno === "string" &&
-			(["53300", "57014", "55P03", "25P04", "57P01", "57P02", "57P03"].includes(
-				error.errno,
-			) ||
-				error.errno.startsWith("08"))
-		)
-			return true;
-		if (
-			"code" in error &&
-			typeof error.code === "string" &&
-			([
-				"53300",
-				"57014",
-				"55P03",
-				"25P04",
-				"57P01",
-				"57P02",
-				"57P03",
-				"ERR_POSTGRES_CONNECTION_CLOSED",
-				"ERR_POSTGRES_CONNECTION_TIMEOUT",
-				"ERR_POSTGRES_CONNECTION_REFUSED",
-				"ERR_POSTGRES_EXPECTED_REQUEST",
-				"ECONNREFUSED",
-				"ECONNRESET",
-				"ENOTFOUND",
-			].includes(error.code) ||
-				error.code.startsWith("08"))
-		)
-			return true;
-		return "cause" in error && this.unavailable(error.cause, depth + 1);
+	private unavailable(
+		error: unknown,
+		depth = 0,
+	): DatabaseFailure["diagnosticCause"] | undefined {
+		if (depth > 5 || !error || typeof error !== "object") return;
+		if ("name" in error && error.name === "TimeoutError") return "TIMEOUT";
+		for (const key of ["errno", "code"] as const) {
+			const code: unknown = Reflect.get(error, key);
+			if (typeof code !== "string") continue;
+			if (code === "53300") return "DATABASE_CAPACITY";
+			if (
+				["57014", "55P03", "25P04", "ERR_POSTGRES_CONNECTION_TIMEOUT"].includes(
+					code,
+				)
+			)
+				return "TIMEOUT";
+			if (
+				code.startsWith("08") ||
+				[
+					"57P01",
+					"57P02",
+					"57P03",
+					"ERR_POSTGRES_CONNECTION_CLOSED",
+					"ERR_POSTGRES_CONNECTION_REFUSED",
+					"ERR_POSTGRES_EXPECTED_REQUEST",
+					"ECONNREFUSED",
+					"ECONNRESET",
+					"ENOTFOUND",
+				].includes(code)
+			)
+				return "CONNECTION_FAILED";
+		}
+		return "cause" in error
+			? this.unavailable(error.cause, depth + 1)
+			: undefined;
 	}
 	async close() {
 		await this.client.close({ timeout: 5 });

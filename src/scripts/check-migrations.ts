@@ -57,8 +57,11 @@ async function roles(database: Database) {
 	return database.client`
 	select rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin,
 		rolreplication, rolbypassrls, rolconnlimit, rolconfig,
-		array(select granted.rolname from pg_auth_members member
-			join pg_roles granted on granted.oid=member.roleid where member.member=role.oid order by granted.rolname) as memberships
+		array(select jsonb_build_array(granted.rolname, grantor.rolname, member.admin_option, member.inherit_option, member.set_option)
+			from pg_auth_members member
+			join pg_roles granted on granted.oid=member.roleid
+			join pg_roles grantor on grantor.oid=member.grantor
+			where member.member=role.oid order by granted.rolname, grantor.rolname) as memberships
 	from pg_roles role order by rolname`;
 }
 

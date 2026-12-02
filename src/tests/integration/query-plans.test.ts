@@ -897,3 +897,51 @@ test.skipIf(Bun.env.KZ_QUERY_PLAN_INDEX_PROBES !== "1")(
 	},
 	60000,
 );
+
+test("ordered expiry and delivery pages avoid a sort", async () => {
+	await expect(
+		database.transaction(async (tx) => {
+			await tx.execute(sql`
+			insert into webhook_deliveries (
+				id, webhook_id, event_id, "global", endpoint_version, url, signing_key_id,
+				payload, state, terminal_at, expires_at, created_at
+			)
+			select gen_random_uuid(),
+				('00000000-0000-0000-0000-' || lpad((n % 100 + 1)::text, 12, '0'))::uuid,
+				gen_random_uuid(), true, 1, 'https://receiver.example/events', gen_random_uuid(),
+				'{}'::jsonb, 'succeeded', now(), now() + interval '1 day',
+				now() - (n / 8) * interval '1 second'
+			from generate_series(1, 8000) n`);
+			await tx.execute(sql`analyze webhook_deliveries`);
+			// Check ordered index paths. PostgreSQL can also choose a bitmap scan
+			// and sort for a small, scattered set of deliveries.
+			await tx.execute(sql`set local enable_bitmapscan = off`);
+
+			const plans = [
+				[
+					sql`select id from licenses order by expires_at asc nulls last, id asc limit 51`,
+					"licenses_expiry_idx",
+				],
+				[
+					sql`select id from licenses order by expires_at desc nulls last, id desc limit 51`,
+					"licenses_expiry_desc_idx",
+				],
+				[
+					sql`select id from webhook_deliveries order by created_at desc, id desc limit 51`,
+					"deliveries_created_idx",
+				],
+				[
+					sql`select id from webhook_deliveries where webhook_id = '00000000-0000-0000-0000-000000000001' order by created_at desc, id desc limit 51`,
+					"deliveries_webhook_idx",
+				],
+			] as const;
+			for (const [query, index] of plans) {
+				const rows = await tx.execute(sql`explain (costs off) ${query}`);
+				const plan = JSON.stringify(rows);
+				expect(plan).toContain(index);
+				expect(plan).not.toContain("Sort");
+			}
+			tx.rollback();
+		}),
+	).rejects.toBeInstanceOf(TransactionRollbackError);
+});

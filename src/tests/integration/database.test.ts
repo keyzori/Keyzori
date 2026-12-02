@@ -120,9 +120,26 @@ test("provisioned runtime can insert evidence but cannot DDL, rewrite evidence o
 	const migrator = new Database(migrationUrl, 2);
 	try {
 		await new MigrationService(migrator).run();
+		const externalLogin = sql.identifier(new URL(runtimeUrl).username);
+		await roles.database.orm.execute(
+			sql`alter role ${externalLogin} set search_path = pg_catalog`,
+		);
+
 		await roles.database
 			.client`revoke delete on public.event_resources, public.settings from keyzori_server`;
 		await new MigrationService(runtime).verifyRuntime();
+		const [path] = await runtime.client`show search_path`;
+		expect(path?.search_path).toBe("public, pg_temp");
+		await roles.database
+			.client`revoke select on public.settings from keyzori_server`;
+		await expect(
+			new MigrationService(runtime).verifyRuntime(),
+		).rejects.toMatchObject({
+			code: "RUNTIME_ROLE_REQUIRED",
+		});
+		await roles.database
+			.client`grant select on public.settings to keyzori_server`;
+
 		await roles.database
 			.client`revoke select on drizzle.__drizzle_migrations from keyzori_server`;
 		await expect(
@@ -134,6 +151,25 @@ test("provisioned runtime can insert evidence but cannot DDL, rewrite evidence o
 		await expect(
 			new MigrationService(migrator).verifyRuntime(),
 		).rejects.toMatchObject({ code: "RUNTIME_ROLE_REQUIRED" });
+
+		const schemaOwner = sql.identifier(new URL(migrationUrl).username);
+		await roles.database.orm.execute(
+			sql`alter schema drizzle owner to ${externalLogin}`,
+		);
+		try {
+			await roles.database.orm.execute(
+				sql`revoke create on schema drizzle from ${externalLogin}`,
+			);
+			await expect(
+				new MigrationService(runtime).verifyRuntime(),
+			).rejects.toMatchObject({
+				code: "RUNTIME_ROLE_REQUIRED",
+			});
+		} finally {
+			await roles.database.orm.execute(
+				sql`alter schema drizzle owner to ${schemaOwner}`,
+			);
+		}
 		const before = await roles.database.client`select * from event_state`;
 		await expect(new RestoreService(runtime).prepare()).rejects.toMatchObject({
 			code: "MIGRATION_ROLE_REQUIRED",

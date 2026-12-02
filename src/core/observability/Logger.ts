@@ -1,3 +1,4 @@
+import { DatabaseFailure } from "../http/HttpError";
 import { errors } from "../http/errors";
 
 const safeCauses = new Set([
@@ -15,6 +16,7 @@ const safeCauses = new Set([
 	"DEPENDENCY_UNAVAILABLE",
 	"TIMEOUT",
 	"CONNECTION_FAILED",
+	"DATABASE_CAPACITY",
 	"AUTHENTICATION_FAILED",
 	"SCHEMA_INCOMPATIBLE",
 	"UNSUPPORTED_DATABASE_VERSION",
@@ -35,6 +37,7 @@ export class Logger {
 	) {}
 	/** Error messages, SQL, URLs and nested driver details are never diagnostic output. */
 	static cause(error: unknown): string {
+		if (error instanceof DatabaseFailure) return error.diagnosticCause;
 		let current = error;
 		for (let depth = 0; depth < 6; depth++) {
 			if (!current || typeof current !== "object") break;

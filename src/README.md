@@ -36,7 +36,7 @@ bun --no-env-file src/main.ts serve
 
 The migration command needs only database configuration. `KZ_MIGRATION_DATABASE_URL` selects its credential; for `migrate` only, `KZ_DATABASE_URL` is a fallback. `prepare-restore` requires the explicit migrator URL and checks authority before writing. Serving verifies history, effective runtime privileges and the publication checkpoint. It refuses incompatible state without migrating, resetting or repairing it. `bun run dev` runs source with automatic restarts.
 
-`keyzori_server` is the canonical runtime privilege role. An external deployment can make it a `NOLOGIN` grantee and let its separately named runtime login inherit those privileges. The login used for serving must not own the schema or be able to assume a role that can rewrite the audit, usage ledger or migration journal. Restore database ownership and grants along with the data.
+`keyzori_server` is the canonical runtime privilege role. An external deployment can make it a `NOLOGIN` grantee and let its separately named runtime login inherit those privileges. Give the runtime role read access to the settings table. Keep ownership of the database and the public and drizzle schemas with separate roles. Serving checks the runtime login's effective and assumable authority, including whether it can rewrite the audit, usage ledger or migration journal. Keyzori configures its connections to resolve application tables in public. Restore database ownership and grants along with the data.
 
 ## Environment
 

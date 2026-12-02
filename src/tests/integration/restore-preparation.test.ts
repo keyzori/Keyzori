@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, TransactionRollbackError } from "drizzle-orm";
 import { fileURLToPath } from "node:url";
 import { t } from "elysia";
 import { RestoreService } from "../../core/database/RestoreService";
@@ -112,6 +112,39 @@ test("offline restore preparation is atomic, changes the epoch and requires deli
 	);
 	await activity.publish();
 	const watermark = await activity.watermark(context.operation());
+	const migrations = new MigrationService(migrator);
+	await expect(
+		migrator.schemaTransaction("restore", async (tx) => {
+			await migrations.verifyRestore(tx);
+			const removed = await tx.execute(sql`
+			delete from activity_events where sequence = (
+				select retained_after + 2 from event_state
+				where sequence > retained_after + 2
+			) returning id`);
+			expect(removed).toHaveLength(1);
+			await expect(migrations.verifyRestore(tx)).rejects.toMatchObject({
+				code: "SCHEMA_INCOMPATIBLE",
+			});
+			tx.rollback();
+		}),
+	).rejects.toBeInstanceOf(TransactionRollbackError);
+	await expect(
+		migrator.schemaTransaction("restore", async (tx) => {
+			await migrations.verifyRestore(tx);
+			await tx.execute(sql`
+			delete from activity_events where sequence = (select retained_after + 1 from event_state)`);
+			await tx.execute(
+				sql`update event_state set retained_after = retained_after + 1`,
+			);
+			await tx.execute(sql`
+				update webhooks set last_sequence = greatest(last_sequence, (select retained_after from event_state))
+				where enabled`);
+
+			await migrations.verifyRestore(tx);
+			tx.rollback();
+		}),
+	).rejects.toBeInstanceOf(TransactionRollbackError);
+
 	const [endpoint] = await context.database.orm
 		.select()
 		.from(webhooks)
