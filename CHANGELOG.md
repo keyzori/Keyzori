@@ -9,6 +9,13 @@
 * Bulk licence updates accept up to 256 requested licence-meter pairs, counting both upserts and removals across the selected licences.
 * Runtime database credentials need settings read access and must not own the database or application schemas. Stop all old server replicas and background workers before applying the new index migration, then start the updated server.
 
+## [3.0.0-beta.3](https://github.com/keyzori/Keyzori/compare/v3.0.0-beta.2...v3.0.0-beta.3) (2026-12-02)
+
+
+### Features
+
+* harden security and high-traffic handling ([#148](https://github.com/keyzori/Keyzori/issues/148)) ([e05acef](https://github.com/keyzori/Keyzori/commit/e05aceff338b8e265af194aec1ed44b5c6fa0819))
+
 ## [3.0.0-beta.2](https://github.com/keyzori/Keyzori/compare/v3.0.0-beta.1...v3.0.0-beta.2) (2026-11-18)
 
 
