@@ -8,14 +8,29 @@ Use the exact [Bun pin](../CONTRIBUTING.md), PostgreSQL 17+ and Redis. From the 
 
 For Compose, set `KZ_MASTER_KEY`, `KZ_POSTGRES_PASSWORD`, `KZ_SERVER_DATABASE_PASSWORD`, and `KZ_MIGRATION_DATABASE_PASSWORD`. Use independent random 32-byte values encoded as 64 hexadecimal characters for each database password; Compose inserts them into connection URLs.
 
-If PostgreSQL initialisation was interrupted, keep the volume and rerun role setup with the intended Compose passwords. Stop the application first, take a backup and run the following from the Compose directory. The bootstrap updates the two Compose login roles, schema ownership and default privileges in one transaction. It preserves existing rows and relation grants.
+If PostgreSQL initialisation was interrupted, keep the volume and rerun role setup with the intended Compose passwords. Stop the application first, take a backup and run the following from the Compose directory. Use the same Compose project, files and image settings as the deployment. For a source build, add `-f compose.build.yml` after `-f compose.yml` in the function below to keep using the local image.
 
 ```sh
-docker compose stop server migrate
-docker compose up -d postgres
-docker compose exec -T postgres sh /docker-entrypoint-initdb.d/01-roles.sh
-docker compose up -d
+compose() { docker compose -f compose.yml "$@"; }
+compose stop server migrate
+compose up -d postgres
+compose exec -T postgres sh -ec '
+  for attempt in $(seq 1 60); do
+    if pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d postgres; then exit 0; fi
+    sleep 1
+  done
+  exit 1
+'
 ```
+
+Wait for the readiness command to succeed. The Compose health check depends on the roles being repaired. If initialisation stopped before the application database was ever created, create it with `compose exec -T postgres createdb -U keyzori keyzori`. If an existing database has gone missing, restore it from backup before proceeding.
+
+```sh
+compose exec -T postgres sh /docker-entrypoint-initdb.d/01-roles.sh
+compose up -d
+```
+
+Role setup updates the two Compose login roles, schema ownership and default privileges in one transaction. It preserves existing rows and relation grants.
 
 For a released V3 image, set `KZ_IMAGE` to its registry digest or `KZ_VERSION` to its published tag:
 
@@ -31,6 +46,8 @@ docker compose -f compose.yml -f compose.build.yml up --no-build -d
 ```
 
 The `migrate` job applies SQL using `keyzori_migrator` before the `server` starts as `keyzori_server`. The runtime role cannot change schema or migration history, or update/delete audit and accepted-usage history. PostgreSQL uses a named persistent volume. Only `127.0.0.1:6284` is published; database and Redis ports stay inside the Compose network. The source container runs as UID 65532 with a read-only root filesystem.
+
+Before applying the ordered history index migration, schedule downtime and stop every old Keyzori server replica and background worker that uses the database. The index changes can block reads and writes until the migration commits. With Compose, stop the old `server` service before bringing up the new stack. For a source deployment, run the migration command after stopping the old processes, then start the updated server after it succeeds.
 
 For an externally managed database, provision separate migrator/runtime roles using [the role setup](../deploy/postgres/01-roles.sh) as the privilege contract. For production source execution, supply the environments separately through your process supervisor or secret store:
 
@@ -101,7 +118,7 @@ Lists always return an array in `data` with `meta.page:{limit,nextCursor,hasMore
 
 `/metrics` is a master-only Prometheus response. WebSocket frames use the protocol below, rather than the HTTP envelope. `/live` reports process liveness without probing dependencies. `/health` returns 200 when ready or 503 with a successful diagnostic envelope when dependencies are unhealthy; admission failure can instead return the normal error envelope. It includes `checkedAt` and `ageMs` for its shared probe, cached for up to roughly one second.
 
-Liveness probes have one separate admission slot, subject to shutdown and request limits. Validation, validation preflight, licence consumption and unmatched requests share a runtime budget. Its ceiling is the smallest of `KZ_MAX_IN_FLIGHT`, the Redis pending-command limit (256), and 16 requests per foreground PostgreSQL connection. The server reserves one slot per 16 places in that budget, rounded up and capped at eight, while leaving at least one runtime slot. The default configuration admits 120 concurrent runtime requests. Other declared routes can use the remaining capacity up to `KZ_MAX_IN_FLIGHT`. Peer and principal rate limits still apply.
+Liveness probes can overlap and remain subject to shutdown and request size limits. Validation, validation preflight, licence consumption and unmatched requests share a runtime budget. Its ceiling is the smallest of `KZ_MAX_IN_FLIGHT`, the Redis pending-command limit (256), and 16 requests per foreground PostgreSQL connection. The server reserves one slot per 16 places in that budget, rounded up and capped at eight, while leaving at least one runtime slot. The default configuration admits 120 concurrent runtime requests. Other declared routes can use the remaining capacity up to `KZ_MAX_IN_FLIGHT`. Peer and principal rate limits still apply.
 
 Each API process has its own admission and PostgreSQL connection budget. When sizing replicas, count the sum of their pools against PostgreSQL's connection limit. Compare successful requests per second, successful p95 latency and publication lag as traffic rises.
 

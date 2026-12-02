@@ -910,7 +910,7 @@ test.skipIf(Bun.env.KZ_QUERY_PLAN_INDEX_PROBES !== "1")(
 	60000,
 );
 
-test("ordered expiry and delivery pages avoid a sort", async () => {
+test("expiry and delivery history indexes support ordered scans without a sort", async () => {
 	await expect(
 		database.transaction(async (tx) => {
 			await tx.execute(sql`

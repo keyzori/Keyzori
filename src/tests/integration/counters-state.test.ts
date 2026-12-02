@@ -539,6 +539,7 @@ test("grouped consumes isolate a locked licence, an invalid increment and a repl
 			code: "INVALID_REQUEST",
 		});
 		hot = charge(4);
+		void hot.catch(() => undefined);
 		const exhausted = expect(charge(5)).rejects.toMatchObject({
 			code: "CONFLICT",
 		});
@@ -568,8 +569,9 @@ test("grouped consumes isolate a locked licence, an invalid increment and a repl
 	} finally {
 		spy.mockRestore();
 		release.resolve();
-		await blocker;
+		await Promise.allSettled([blocker, hot]);
 	}
+	await blocker;
 	expect((await hot)?.data.replayed).toBe(false);
 	for (const [index, id] of ids.entries()) {
 		const state = await history(id);

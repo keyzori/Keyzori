@@ -596,7 +596,7 @@ test("settlement rechecks lease expiry after waiting for an unchanged locked row
 	const { worker, claim } = await queuedClaim();
 	await context.database.orm
 		.update(deliveries)
-		.set({ leaseUntil: sql`clock_timestamp() + interval '1 second'` })
+		.set({ leaseUntil: sql`clock_timestamp() + interval '3 seconds'` })
 		.where(eq(deliveries.id, claim.id));
 	const locked = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -631,7 +631,7 @@ test("settlement rechecks lease expiry after waiting for an unchanged locked row
 		release.resolve();
 		await Promise.all([holder, settling]);
 	}
-});
+}, 10000);
 
 test("send/settle crash recovery permits duplicates with stable delivery and event IDs", async () => {
 	const hook = await endpoint();

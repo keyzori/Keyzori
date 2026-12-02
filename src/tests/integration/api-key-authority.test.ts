@@ -243,6 +243,7 @@ test("grant reads queue behind the credential lock and see the committed revocat
 	const principal = await context.auth.authenticate(
 		`Bearer ${issued.credential}`,
 	);
+	expect(() => context.auth.requireGroup(principal, groupId)).not.toThrow();
 	const held = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const writer = context.database.orm.transaction(async (tx) => {

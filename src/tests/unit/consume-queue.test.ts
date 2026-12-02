@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { ConsumeQueue } from "../../plugins/licenses/ConsumeQueue";
 
 type Job = { credential: string; licenseId: string; deadline: number };
@@ -140,4 +140,43 @@ test("queued charges combine across 200ms of deadlines while short deadlines and
 		{ ids: ["first", "earlier", "at boundary"], deadline: base - 140 },
 	]);
 	expect(singles.sort()).toEqual(["past boundary", "short"]);
+});
+
+test("a flush rejects expired lock retries even before their timers run", async () => {
+	let now = Date.now();
+	const clock = spyOn(Date, "now").mockImplementation(() => now);
+	const skipped = Promise.withResolvers<void>();
+	let groups = 0;
+	const singles: string[] = [];
+	const queue = new ConsumeQueue<Job, string>(
+		1,
+		async ({ licenseId }) => {
+			singles.push(licenseId);
+			return licenseId;
+		},
+		async (jobs) => {
+			groups++;
+			skipped.resolve();
+			return jobs.map(() => "skipped");
+		},
+	);
+	const retry = (licenseId: string) =>
+		queue.get({ credential: "a", licenseId, deadline: now + 10000 });
+	const first = retry("one"),
+		second = retry("two");
+	const outcomes = Promise.allSettled([first, second]);
+	try {
+		await skipped.promise;
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		now += 5001;
+		expect(await queue.get(job("b", "fresh"), false)).toBe("fresh");
+		expect(await outcomes).toMatchObject([
+			{ status: "rejected", reason: { diagnosticCause: "TIMEOUT" } },
+			{ status: "rejected", reason: { diagnosticCause: "TIMEOUT" } },
+		]);
+		expect(groups).toBe(1);
+		expect(singles).toEqual(["fresh"]);
+	} finally {
+		clock.mockRestore();
+	}
 });

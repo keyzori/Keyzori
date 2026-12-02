@@ -2,7 +2,7 @@ import type { Metrics } from "../observability/Metrics";
 import type { $TrackedRequest } from "../../types/http";
 import { operationFor } from "./operations";
 
-type AdmissionLane = "live" | "runtime" | "control";
+type AdmissionLane = "runtime" | "control";
 
 export class RequestTracker {
 	private readonly requests = new WeakMap<
@@ -15,7 +15,7 @@ export class RequestTracker {
 			operation: ReturnType<typeof operationFor>;
 		}
 	>();
-	private readonly admitted = { live: 0, runtime: 0, control: 0 };
+	private readonly admitted = { runtime: 0, control: 0 };
 	draining = false;
 	active = 0;
 	constructor(private readonly metrics?: Metrics) {}
@@ -79,12 +79,10 @@ export class RequestTracker {
 		const entry = this.requests.get(request);
 		if (!entry || entry.finished) return false;
 		if (entry.lane) return true;
-		const { live, runtime, control } = this.admitted;
+		const { runtime, control } = this.admitted;
 		if (
-			lane === "live"
-				? live >= 1
-				: runtime + control >= maxInFlight ||
-					(lane === "runtime" && runtime >= runtimeLimit)
+			runtime + control >= maxInFlight ||
+			(lane === "runtime" && runtime >= runtimeLimit)
 		)
 			return false;
 		entry.lane = lane;

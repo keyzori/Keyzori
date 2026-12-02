@@ -10,6 +10,7 @@ import { LicenseService } from "../../plugins/licenses/LicenseService";
 import { MeterService } from "../../plugins/licenses/MeterService";
 import { EventService } from "../../plugins/webhooks/EventService";
 import { TestContext } from "../fixtures/TestContext";
+import { waitForGate } from "../fixtures/waitForGate";
 import { TcpProxy } from "../fixtures/TcpProxy";
 
 const context = new TestContext();
@@ -190,31 +191,39 @@ test("a blocked licence yields a one-connection pool to an unrelated charge whil
 		held.resolve();
 		await release.promise;
 	});
-	await held.promise;
 	const charge = (licenseId: string, deadlineAt: number) =>
 		service.consume(
 			{ licenseId, usage: { requests: "1" } },
 			{ ...context.operation(), deadlineAt },
 		);
-	const hotCharges = Promise.all(
-		Array.from({ length: 6 }, () => charge(hot, Date.now() + 6000)),
-	);
+	const pending: Promise<unknown>[] = [];
 	try {
-		await context.fixture.waitForBlockedQuery("%licenses%for share%");
-		const expired = expect(charge(hot, Date.now() + 200)).rejects.toMatchObject(
-			{ code: "SERVICE_UNAVAILABLE" },
+		await waitForGate(held.promise, blocker);
+		const charges = Array.from({ length: 6 }, () =>
+			charge(hot, Date.now() + 6000),
 		);
+		pending.push(...charges);
+		const hotCharges = Promise.all(charges);
+		await waitForGate(
+			context.fixture.waitForBlockedQuery("%licenses%for share%"),
+			hotCharges,
+		);
+		const expired = (async () => {
+			await expect(charge(hot, Date.now() + 200)).rejects.toMatchObject({
+				code: "SERVICE_UNAVAILABLE",
+			});
+		})();
+		pending.push(expired);
+		void expired.catch(() => undefined);
 		const healthy = await charge(other, Date.now() + 1000);
 		expect(healthy.data.entries[0]?.after).toBe("1");
 		await expired;
+		release.resolve();
+		await Promise.all([blocker, hotCharges]);
 	} finally {
 		release.resolve();
-		await blocker;
-		try {
-			await hotCharges;
-		} finally {
-			await database.close();
-		}
+		await Promise.allSettled([blocker, ...pending]);
+		await database.close();
 	}
 	const [counter] = await context.database.orm
 		.select({ value: meters.value })
@@ -276,11 +285,12 @@ test("a grouped charge serialises replay, multi-meter spending and detail reads 
 		usage: { requests: "1" },
 	});
 	const original = context.operation();
-	const writes = Promise.all([
+	const writerCharges = [
 		writer.consume(input(first), original),
 		writer.consume(input(second), context.operation()),
-	]);
-	const pending: Promise<unknown>[] = [writes];
+	] as const;
+	const writes = Promise.all(writerCharges);
+	const pending: Promise<unknown>[] = [...writerCharges];
 	try {
 		await Promise.race([
 			staged.promise,

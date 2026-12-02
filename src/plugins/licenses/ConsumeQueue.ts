@@ -89,6 +89,15 @@ export class ConsumeQueue<J extends Charge, T> {
 		}
 		while (this.running < this.capacity && this.pending.length) {
 			const now = Date.now();
+			// A permit can free up before the timer for an expired entry runs.
+			this.pending = this.pending.filter((entry) => {
+				if (entry.job.deadline > now && (entry.lockDeadline ?? Infinity) > now)
+					return true;
+				clearTimeout(entry.timer);
+				this.outstanding--;
+				entry.reject(new DatabaseFailure("TIMEOUT"));
+				return false;
+			});
 			let first: Waiting<J, T> | undefined;
 			let leastActive = 2,
 				next = Infinity;

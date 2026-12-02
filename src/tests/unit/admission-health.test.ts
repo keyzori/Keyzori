@@ -132,10 +132,16 @@ test("in-flight admission rejects before JSON parsing, authentication or databas
 		expect(context.authenticate).not.toHaveBeenCalled();
 		expect(context.settings).not.toHaveBeenCalled();
 		expect(context.database).not.toHaveBeenCalled();
-		expect((await fetch(live)).status).toBe(200);
-		expect((await fetch(live, { method: "HEAD" })).status).toBe(
-			idleHead.status,
-		);
+		const heldLive = new Request(live.href);
+		await context.services.requests.admit(heldLive, "127.0.0.1");
+		try {
+			expect((await fetch(live)).status).toBe(200);
+			expect((await fetch(live, { method: "HEAD" })).status).toBe(
+				idleHead.status,
+			);
+		} finally {
+			context.services.tracker.finish(heldLive, "/live", 200);
+		}
 		expect(context.redis).toHaveBeenCalledTimes(1);
 		await until(() => context.services.tracker.active === 1);
 		release.resolve();

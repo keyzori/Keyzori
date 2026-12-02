@@ -8,6 +8,7 @@ import { activityEvents } from "../../core/database/schema/events";
 import { Replay } from "../../core/security/Replay";
 import { LicenseContext } from "../../plugins/licenses/LicenseContext";
 import { TestContext } from "../fixtures/TestContext";
+import { waitForGate } from "../fixtures/waitForGate";
 
 const context = new TestContext();
 beforeAll(() => context.start());
@@ -90,13 +91,17 @@ test("administrative licence detail waits for a charge before reading its meter 
 		{ licenseId: issued.data.id, usage: { uses: "3" } },
 		context.operation(),
 	);
+	let detail: ReturnType<typeof context.licenses.read> | undefined;
 	try {
-		await written.promise;
-		const detail = context.licenses.read(
+		await waitForGate(written.promise, charge);
+		detail = context.licenses.read(
 			new URLSearchParams({ id: issued.data.id }),
 			context.operation(),
 		);
-		await context.fixture.waitForBlockedQuery("%pg_advisory_xact_lock_shared%");
+		await waitForGate(
+			context.fixture.waitForBlockedQuery("%pg_advisory_xact_lock_shared%"),
+			detail,
+		);
 		expect(clock).not.toHaveBeenCalled();
 		release.resolve();
 		await charge;
@@ -107,9 +112,9 @@ test("administrative licence detail waits for a charge before reading its meter 
 		expect(clock).toHaveBeenCalledTimes(1);
 	} finally {
 		release.resolve();
+		await Promise.allSettled([charge, detail]);
 		gate.mockRestore();
 		clock.mockRestore();
-		await charge;
 	}
 });
 
@@ -280,7 +285,7 @@ test("idempotency expiry is evaluated after waiting for its command lock", async
 		await context.fixture.waitForBlockedQuery("%pg_advisory_xact_lock%");
 		await context.database.orm
 			.update(receipts)
-			.set({ expiresAt: sql`clock_timestamp()` })
+			.set({ expiresAt: sql`date_trunc('milliseconds', clock_timestamp())` })
 			.where(eq(receipts.key, operation.idempotencyKey ?? ""));
 	} finally {
 		release.resolve();
@@ -319,7 +324,10 @@ test("counter adjustments use database time after waiting for the licence lock",
 		await context.fixture.waitForBlockedQuery("%licenses%for update%");
 		await context.database.orm
 			.update(meters)
-			.set({ value: "5", nextResetAt: sql`clock_timestamp()` })
+			.set({
+				value: "5",
+				nextResetAt: sql`date_trunc('milliseconds', clock_timestamp())`,
+			})
 			.where(eq(meters.licenseId, issued.data.id));
 	} finally {
 		release.resolve();

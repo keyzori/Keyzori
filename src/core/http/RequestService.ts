@@ -41,8 +41,9 @@ export class RequestService {
 			!operation ||
 			operation.path === "/validate" ||
 			operation.path === "/licenses/consume";
-		const lane = live ? "live" : runtime ? "runtime" : "control";
+		const lane = runtime ? "runtime" : "control";
 		if (
+			!live &&
 			!this.tracker.acquire(request, lane, this.maxInFlight, this.runtimeLimit)
 		) {
 			this.metrics?.admissionFailure("capacity");
