@@ -1,6 +1,6 @@
 # Contributing
 
-Keyzori runs directly from TypeScript using Bun. Use the exact runtime from `.bun-version` and `.bun-revision`; dependency versions remain locked, including the Elysia 2 beta and Drizzle 1 release candidate.
+Keyzori runs directly from TypeScript using Bun. Use the exact runtime from `.bun-version` and `.bun-revision`; dependency versions remain locked, including the Elysia 2 release candidate and Drizzle 1 release candidate.
 
 ```sh
 test "$(bun --revision)" = "$(cat .bun-revision)"
@@ -12,7 +12,7 @@ bun run format:check
 bun run test:unit
 ```
 
-To select the pinned executable in a separate prefix, follow [the CI bootstrap](.github/actions/setup-bun/action.yml): use a stable Bun installer, set `BUN_INSTALL`, `BUN_INSTALL_GLOBAL_DIR` and `BUN_INSTALL_BIN` to the private prefix, run `bun add --global --trust "bun@$(cat .bun-version)"`, then put its bin directory first on `PATH`. The npm package `bun@1.4.4-canary.20261118.1` reports runtime revision `1.4.5-canary.1+4ce14ba8b`. Its [upstream commit descends from patched 1.4.4](https://github.com/oven-sh/bun/compare/bun-v1.4.4...4ce14ba8b150c3c7315284f3df8480eb4158b38a). Bun types remain at `1.4.4`. After the frozen install, doctor verifies that full revision and the installed direct and override pins. Update both pin files, `packageManager`, and the engine version together.
+To select the pinned executable in a separate prefix, follow [the CI bootstrap](.github/actions/setup-bun/action.yml): use a stable Bun installer, set `BUN_INSTALL`, `BUN_INSTALL_GLOBAL_DIR` and `BUN_INSTALL_BIN` to the private prefix, run `bun add --global --trust "bun@$(cat .bun-version)"`, then put its bin directory first on `PATH`. The npm package `bun@1.4.4-canary.20261118.1` reports runtime revision `1.4.5-canary.1+4ce14ba8b`. Its [upstream commit descends from patched 1.4.4](https://github.com/oven-sh/bun/compare/bun-v1.4.4...4ce14ba8b150c3c7315284f3df8480eb4158b38a). Bun types are pinned to `1.4.5`. After the frozen install, doctor verifies that full revision and the installed direct and override pins. Update both pin files, `packageManager`, and the engine version together.
 
 `bun check --types` is a narrow diagnostic and does not start external services. It deliberately remains available when diagnosing a runtime mismatch; report the actual revision with results. `bun check` requires the pin and runs types, native lint/format checks, schema verification and all tests.
 

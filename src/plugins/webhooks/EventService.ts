@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type WithSubquery } from "drizzle-orm";
 import { licenses } from "../../core/database/schema/licenses";
 import {
 	activityEvents,
@@ -108,8 +108,9 @@ export class EventService {
 		data: NoInfer<$EventInput<E>>,
 		now = new Date(),
 		authority: $EventAuthority = {},
+		writes: WithSubquery[] = [],
 	) {
-		return this.emitChecked(tx, event, data, now, authority);
+		return this.emitChecked(tx, event, data, now, authority, writes);
 	}
 
 	/** Registry-driven producers (for example audit actions) still validate exact payloads. */
@@ -119,6 +120,39 @@ export class EventService {
 		input: unknown,
 		now = new Date(),
 		authority: $EventAuthority = {},
+		writes: WithSubquery[] = [],
+	) {
+		const row = await this.prepare(tx, event, input, now, authority);
+		const [stored] = await this.append(tx, [row], writes);
+		if (!stored) throw new Error("Event revision missing");
+		return stored;
+	}
+
+	/** All resources must be distinct and locked in licence order by the caller. */
+	async consumed(
+		tx: $Transaction,
+		operations: {
+			licenseId: string;
+			groupId: string | null;
+			operationId: string;
+			now: Date;
+		}[],
+		writes: WithSubquery[],
+	) {
+		const rows = await Promise.all(
+			operations.map(({ now, ...data }) =>
+				this.prepare(tx, "usage.consumed", data, now, {}),
+			),
+		);
+		await this.append(tx, rows, writes);
+	}
+
+	private async prepare(
+		tx: $Transaction,
+		event: $WebhookEvent,
+		input: unknown,
+		now: Date,
+		authority: $EventAuthority,
 	) {
 		if (!input || typeof input !== "object" || Array.isArray(input))
 			throw new Error("Invalid event data");
@@ -180,36 +214,93 @@ export class EventService {
 			createdAt: now.toISOString(),
 		});
 		const resource = resourceOf(validated);
-		// The upsert holds a per-resource lock through COMMIT. Allocate ordinal only
-		// afterwards: later revisions cannot become visible before an earlier one.
-		const [version] = await tx
-			.insert(eventResources)
-			.values({ ...resource, revision: 1n })
-			.onConflictDoUpdate({
-				target: [eventResources.type, eventResources.id],
-				set: { revision: sql`${eventResources.revision} + 1` },
-			})
-			.returning();
-		if (!version) throw new Error("Event resource revision unavailable");
-		const payload = readEventEnvelope({
-			...validated,
-			resource: { ...resource, revision: String(version.revision) },
-		});
-		if (Buffer.byteLength(JSON.stringify(payload)) > 32768)
-			throw new Error("Event payload exceeds budget");
-		await tx.insert(activityEvents).values({
-			id: payload.id,
+		const payload = { ...validated, resource: { ...resource, revision: "1" } };
+		return {
+			id,
 			event,
-			groupId: "groupId" in payload.data ? payload.data.groupId : null,
-			requiredGroupIds,
-			requiresAllGroups: authority.requiresAllGroups ?? false,
-			global: !scoped || (event === "validation.failed" && licenseId == null),
 			payload,
-			resourceType: resource.type,
-			resourceId: resource.id,
-			resourceRevision: version.revision,
-			createdAt: now,
+			resource,
+			group_id: "groupId" in validated.data ? validated.data.groupId : null,
+			required_groups: requiredGroupIds,
+			requires_all: authority.requiresAllGroups ?? false,
+			global_event:
+				!scoped || (event === "validation.failed" && licenseId == null),
+			created_at: now.toISOString(),
+			// Subtract the placeholder digit. Check the actual revision length in SQL.
+			base_bytes: Buffer.byteLength(JSON.stringify(payload)) - 1,
+		};
+	}
+
+	private async append(
+		tx: $Transaction,
+		rows: Awaited<ReturnType<EventService["prepare"]>>[],
+		writes: WithSubquery[],
+	) {
+		const input = tx.$with("event_input", {}).as(sql`
+			select * from jsonb_to_recordset(${JSON.stringify(rows)}::text::jsonb) as e(
+				id uuid, event text, group_id uuid, required_groups uuid[], requires_all boolean,
+				global_event boolean, payload jsonb, resource jsonb, created_at timestamptz, base_bytes integer
+			)`);
+		const version = tx.$with("event_version").as(
+			tx
+				.insert(eventResources)
+				.values(
+					rows
+						.map(({ resource }) => ({ ...resource, revision: 1n }))
+						.sort(
+							(a, b) =>
+								a.type.localeCompare(b.type) || a.id.localeCompare(b.id),
+						),
+				)
+				.onConflictDoUpdate({
+					target: [eventResources.type, eventResources.id],
+					set: { revision: sql`${eventResources.revision} + 1` },
+				})
+				.returning({
+					type: eventResources.type,
+					id: eventResources.id,
+					revision: eventResources.revision,
+				}),
+		);
+		// The locked revision is the source of each INSERT. Its ordinal can only
+		// be allocated after the resource's predecessor has committed.
+		const inserted = await tx
+			.with(...writes, input, version)
+			.insert(
+				activityEvents,
+				"id",
+				"event",
+				"groupId",
+				"requiredGroupIds",
+				"requiresAllGroups",
+				"global",
+				"payload",
+				"resourceType",
+				"resourceId",
+				"resourceRevision",
+				"createdAt",
+			)
+			.select(
+				sql`select e.id, e.event, e.group_id, e.required_groups, e.requires_all, e.global_event,
+				jsonb_set(e.payload, '{resource,revision}', to_jsonb(v.revision::text)),
+				v.type, v.id, v.revision, e.created_at
+				from ${input} e join ${version} v on v.type = e.resource->>'type' and v.id = e.resource->>'id'
+				where e.base_bytes + length(v.revision::text) <= 32768`,
+			)
+			.returning({
+				id: activityEvents.id,
+				revision: activityEvents.resourceRevision,
+			});
+		const revisions = new Map(
+			inserted.map(({ id, revision }) => [id, revision]),
+		);
+		return rows.map(({ id, payload, resource }) => {
+			const revision = revisions.get(id);
+			if (!revision) throw new Error("Event payload exceeds budget");
+			return readEventEnvelope({
+				...payload,
+				resource: { ...resource, revision: String(revision) },
+			});
 		});
-		return payload;
 	}
 }

@@ -65,19 +65,7 @@ services:
       - postgres:/var/lib/postgresql
       - ./deploy/postgres/01-roles.sh:/docker-entrypoint-initdb.d/01-roles.sh:ro
     healthcheck:
-      test:
-        [
-          "CMD",
-          "pg_isready",
-          "-h",
-          "127.0.0.1",
-          "-p",
-          "5432",
-          "-U",
-          "keyzori",
-          "-d",
-          "keyzori",
-        ]
+      test: ["CMD", "sh", "/docker-entrypoint-initdb.d/01-roles.sh", "--check"]
       interval: 5s
       timeout: 3s
       retries: 12

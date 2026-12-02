@@ -3,7 +3,7 @@ import { TestHttp } from "../fixtures/TestHttp";
 import { checkedJSON } from "../fixtures/Json";
 import { t } from "elysia";
 import { httpModel } from "../../core/http/model";
-import { operationFor } from "../../core/http/operations";
+import { operations } from "../../core/http/operations";
 
 const issuedModel = t.Object({
 	data: t.Object({ id: httpModel.id, credential: t.String() }),
@@ -62,15 +62,10 @@ beforeAll(async () => {
 });
 afterAll(() => context.stop());
 
-test("every protected method rejects anonymous, unrelated scopes and licence mutations", async () => {
-	const id = Bun.randomUUIDv7();
-	let checked = 0;
-	const protectedRoutes = context.app.routes.filter((route) => {
-		const policy = operationFor(route.method, route.path);
-		if (!policy) throw new Error(`Missing operation policy: ${route.path}`);
-		return policy.access !== "public" && route.path !== "/events/stream";
-	});
-	for (const route of protectedRoutes) {
+for (const route of operations) {
+	if (route.access === "public" || route.path === "/events/stream") continue;
+	test(`${route.method} ${route.path} rejects anonymous, unrelated and licence credentials`, async () => {
+		const id = Bun.randomUUIDv7();
 		const path = route.path.replace(":id", id);
 		let body: Record<string, unknown> | undefined;
 		if (route.method !== "GET") {
@@ -120,9 +115,7 @@ test("every protected method rejects anonymous, unrelated scopes and licence mut
 			`${route.method} ${route.path} anonymous`,
 		).toBe(401);
 		const wrongScope =
-			operationFor(route.method, route.path)?.access === "licenses:read"
-				? userReader
-				: licenceReader;
+			route.access === "licenses:read" ? userReader : licenceReader;
 		expect(
 			(
 				await context.request(path, {
@@ -141,10 +134,8 @@ test("every protected method rejects anonymous, unrelated scopes and licence mut
 			).status,
 			`${route.method} ${route.path} licence`,
 		).toBe(401);
-		checked++;
-	}
-	expect(checked).toBe(protectedRoutes.length);
-});
+	});
+}
 
 test("ordinary JSON responses retain their contract with a spoofed upgrade header", async () => {
 	const response = await context.request("/licenses", {

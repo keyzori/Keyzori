@@ -218,6 +218,16 @@ export class RuntimeWebhookFixture {
 	}
 	async run(contract: RuntimeContract) {
 		const trusted = await this.endpoint(contract, "/signed");
+		const handshake = await fetch(`https://${this.address}:8444/tls-ready`, {
+			headers: { Authorization: `Bearer ${this.token}` },
+			tls: { ca: await Bun.file(join(this.directory, "untrusted.pem")).text() },
+			signal: AbortSignal.timeout(2000),
+		});
+		assert.equal(
+			handshake.status,
+			204,
+			"Untrusted fixture listener must accept its own certificate",
+		);
 		const untrusted = await this.endpoint(contract, "/untrusted", false);
 		const redirect = await this.endpoint(contract, "/redirect");
 		await contract.data("/licenses", "POST", {});

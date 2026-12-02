@@ -4,6 +4,7 @@ import { writeInstant } from "../../core/http/instant";
 import { deletionColumns } from "./LicenseCascade";
 import { LicenseContext } from "./LicenseContext";
 import { LicenseUsage } from "./LicenseUsage";
+import { lockUsageView } from "./UsageLocks";
 import { LicenseRegistrations } from "./LicenseRegistrations";
 import { Eligibility } from "../validate/Eligibility";
 import { licenses } from "../../core/database/schema/licenses";
@@ -177,8 +178,6 @@ export class LicenseService {
 					query.where,
 					this.auth.groupFilter(principal, licenses.groupId),
 				);
-				// A detail projection reads several child tables. All child mutations
-				// take the licence lock, so this also freezes its group authority.
 				const view = new LicenseView(this.meters);
 				if (query.id) {
 					const [row] = await tx
@@ -188,6 +187,9 @@ export class LicenseService {
 						.limit(1)
 						.for("share");
 					if (!row) throw new HttpError("NOT_FOUND");
+					// Keep both the licence policy and its balances stable across
+					// the projection clock and the subsequent child-table reads.
+					await lockUsageView(tx, row.id);
 					return { data: await view.read(tx, row, await this.context.now(tx)) };
 				}
 				const rows = await tx
@@ -266,6 +268,16 @@ export class LicenseService {
 						? { allowedIps: await this.ip.canonicalRules(tx, allowedIps) }
 						: {}),
 				};
+				if (
+					definitions &&
+					locked.length *
+						((definitions.upsert?.length ?? 0) +
+							(definitions.remove?.length ?? 0)) >
+						256
+				)
+					throw new HttpError("INVALID_REQUEST", {
+						meters: "A bulk update may address at most 256 licence-meter pairs",
+					});
 				const expiry = expiresAt == null ? expiresAt : writeInstant(expiresAt);
 				for (const row of locked) {
 					const before = this.fields(row);

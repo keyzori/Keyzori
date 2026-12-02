@@ -31,6 +31,7 @@ import { version } from "../version";
 
 export class ServerServices {
 	readonly database;
+	readonly publicationDatabase;
 	readonly redis;
 	readonly logger;
 	readonly metrics = new Metrics();
@@ -52,10 +53,19 @@ export class ServerServices {
 	readonly webhooks;
 	readonly dispatcher;
 	readonly webhookQueue;
-	constructor(config: Config, rateLimitNamespace?: string) {
+	constructor(
+		config: Config,
+		rateLimitNamespace?: string,
+		options: { isolatePublication?: boolean } = {},
+	) {
+		// Keep the sum of both pools within the configured per-process budget.
+		this.publicationDatabase =
+			options.isolatePublication && config.poolSize > 1
+				? new Database(config.databaseUrl, 1, this.metrics)
+				: undefined;
 		this.database = new Database(
 			config.databaseUrl,
-			config.poolSize,
+			config.poolSize - (this.publicationDatabase ? 1 : 0),
 			this.metrics,
 		);
 		this.redis = new Redis(config.redisUrl);
@@ -80,6 +90,7 @@ export class ServerServices {
 			config.maxInFlight,
 			config.peerRequestsPerMinute,
 			this.metrics,
+			Math.min(this.redis.maxPending, 16 * this.database.poolSize),
 		);
 		const idem = new IdempotencyService(
 			this.database,
@@ -95,6 +106,8 @@ export class ServerServices {
 			config.maxStreams,
 			{},
 			this.metrics,
+			this.settings,
+			this.publicationDatabase,
 		);
 		this.meters = new MeterService(this.audit, events);
 		const deletion = new LicenseDeletion(this.audit, events);

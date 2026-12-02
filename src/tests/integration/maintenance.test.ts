@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { MaintenanceService } from "../../core/MaintenanceService";
 import { audits } from "../../core/database/schema/audits";
@@ -494,4 +494,41 @@ test("history cleanup is bounded and retains old pending and claimed deliveries"
 			.from(deliveries)
 			.where(eq(deliveries.id, extra.id)),
 	).toHaveLength(0);
+});
+
+test("draining finishes an admitted reset and skips subsequent claims and cleanup", async () => {
+	const first = await overdue();
+	const second = await overdue(["uses"], new Date(1));
+	const admitted = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const effective = context.meters.effective.bind(context.meters);
+	const spy = spyOn(context.meters, "effective").mockImplementation(
+		async (...args) => {
+			admitted.resolve();
+			await release.promise;
+			return effective(...args);
+		},
+	);
+	let draining = false;
+	let cleanup = false;
+	const pass = maintenance.runOnce(
+		async () => {
+			cleanup = true;
+			return 0;
+		},
+		() => draining,
+	);
+	try {
+		await Promise.race([admitted.promise, pass]);
+		draining = true;
+		release.resolve();
+		await pass;
+		expect((await balances(first))[0]?.value).toBe("0");
+		expect((await balances(second))[0]?.value).toBe("7");
+		expect(cleanup).toBe(false);
+	} finally {
+		release.resolve();
+		await pass;
+		spy.mockRestore();
+	}
 });

@@ -23,6 +23,7 @@ COPY --chown=65532:65532 src ./src
 USER 65532:65532
 ENV KZ_API_HOST=0.0.0.0 KZ_API_PORT=6284
 EXPOSE 6284
-HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 CMD ["keyzori-bun", "--no-env-file", "src/main.ts", "healthcheck"]
+# Keep consecutive probes outside the 60-second peer window at the minimum allowance.
+HEALTHCHECK --interval=65s --timeout=5s --retries=3 CMD ["keyzori-bun", "--no-env-file", "src/main.ts", "healthcheck"]
 ENTRYPOINT ["keyzori-bun", "--no-env-file", "src/main.ts"]
 CMD ["serve"]

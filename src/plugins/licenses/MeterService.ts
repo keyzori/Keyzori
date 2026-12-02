@@ -259,6 +259,15 @@ export class MeterService {
 			.from(meters)
 			.where(eq(meters.licenseId, licenseId))
 			.orderBy(asc(meters.name));
+		return this.resetDue(tx, rows, evidence, now);
+	}
+
+	async resetDue(
+		tx: $Transaction,
+		rows: $Meter[],
+		evidence: $AuditInput,
+		now: Date,
+	) {
 		const effective: $Meter[] = [];
 		for (const row of rows) {
 			if (!row.schedule || (row.nextResetAt && row.nextResetAt > now)) {
@@ -311,15 +320,21 @@ export class MeterService {
 		const entries = Object.entries(usage);
 		if (entries.length === 0 || entries.length > 128)
 			throw new HttpError("INVALID_REQUEST");
+		const byName = new Map(rows.map((row) => [row.name, row]));
+		const deltas = new Map<string, string>();
 		for (const [name, increment] of entries) {
-			const meter = rows.find((row) => row.name === name);
+			const meter = byName.get(name);
 			if (!meter) throw new HttpError("INVALID_USAGE_METER");
-			this.decimal.value(increment, meter.precision, true);
+			deltas.set(name, this.decimal.value(increment, meter.precision, true));
 			if (now && meter.startsAt && now < meter.startsAt)
 				throw new HttpError("CONFLICT", {
 					usage: `Counter ${name} has not started`,
 				});
 		}
+		return rows.flatMap((row) => {
+			const delta = deltas.get(row.name);
+			return delta === undefined ? [] : [{ row, delta }];
+		});
 	}
 
 	/** Every requested increment succeeds in the surrounding transaction, or none do. */
@@ -330,46 +345,87 @@ export class MeterService {
 		evidence: $AuditInput,
 		now: Date,
 	) {
-		this.validateUsage(rows, usage, now);
+		const requested = this.validateUsage(rows, usage, now);
+		const result = await this.increment(tx, requested);
 		const entries: $UsageEntry[] = [];
-		for (const row of rows) {
-			const increment = Object.hasOwn(usage, row.name)
-				? usage[row.name]
-				: undefined;
-			if (increment === undefined) continue;
-			const delta = this.decimal.value(increment, row.precision, true);
-			const next = sql`${meters.value} + ${delta}::numeric`;
-			const [updated] = await tx
-				.update(meters)
-				.set({ value: next })
-				.where(
-					and(
-						eq(meters.id, row.id),
-						eq(meters.value, row.value),
-						eq(meters.definitionRevision, row.definitionRevision),
-						eq(meters.resetGeneration, row.resetGeneration),
-						sql`(${meters.limit} is null or ${next} <= ${meters.limit}) and ${next} < power(10::numeric, ${15 - row.precision})`,
-					),
-				)
-				.returning();
-			if (!updated)
-				throw new HttpError("CONFLICT", {
-					usage: `Counter ${row.name} would exceed its limit or numeric range`,
-				});
-			entries.push({
-				...this.identity(updated),
-				name: row.name,
-				delta,
-				before: this.decimal.value(row.value, row.precision),
-				after: this.decimal.value(updated.value, row.precision),
-				limit:
-					row.limit === null
-						? null
-						: this.decimal.value(row.limit, row.precision),
-			});
-			await this.limitCrossing(tx, row, updated, evidence, now);
-		}
+		for (const { row, delta } of requested)
+			entries.push(
+				await this.appliedEntry(
+					tx,
+					row,
+					delta,
+					result.get(row.id),
+					evidence,
+					now,
+				),
+			);
 		return entries;
+	}
+
+	/** Each guard applies to one counter. Callers decide whether a failed guard rolls back its siblings. */
+	async increment(
+		tx: $Transaction,
+		requested: { row: $Meter; delta: string }[],
+	) {
+		const inputs = sql.join(
+			requested.map(
+				({ row, delta }) =>
+					sql`(${row.id}::uuid, ${row.value}::numeric, ${row.definitionRevision}::integer, ${row.resetGeneration}::integer, ${delta}::numeric)`,
+			),
+			sql`, `,
+		);
+		const next = sql`${meters.value} + change.delta`;
+		const updated = await tx
+			.update(meters)
+			.set({ value: next })
+			.from(
+				sql`(values ${inputs}) as change(id, prior, revision, generation, delta)`,
+			)
+			.where(
+				sql`${meters.id} = change.id and ${meters.value} = change.prior
+				and ${meters.definitionRevision} = change.revision and ${meters.resetGeneration} = change.generation
+				and (${meters.limit} is null or ${next} <= ${meters.limit})
+				and ${next} < power(10::numeric, 15 - ${meters.precision})`,
+			)
+			.returning({
+				id: meters.id,
+				value: meters.value,
+				reached: sql<boolean | null>`${meters.value} = ${meters.limit}`,
+			});
+		return new Map(updated.map((meter) => [meter.id, meter]));
+	}
+
+	async appliedEntry(
+		tx: $Transaction,
+		row: $Meter,
+		delta: string,
+		changed: { value: string; reached: boolean | null } | undefined,
+		evidence: $AuditInput,
+		now: Date,
+	): Promise<$UsageEntry> {
+		if (!changed)
+			throw new HttpError("CONFLICT", {
+				usage: `Counter ${row.name} would exceed its limit or numeric range`,
+			});
+		if (changed.reached && row.limit !== null)
+			await this.limitEvent(
+				tx,
+				{ ...row, value: changed.value },
+				row.limit,
+				evidence,
+				now,
+			);
+		return {
+			...this.identity(row),
+			name: row.name,
+			delta,
+			before: this.decimal.value(row.value, row.precision),
+			after: this.decimal.value(changed.value, row.precision),
+			limit:
+				row.limit === null
+					? null
+					: this.decimal.value(row.limit, row.precision),
+		};
 	}
 
 	async adjust(
@@ -502,16 +558,26 @@ export class MeterService {
 			})
 			.from(sql`(values (1)) as comparison`);
 		if (result?.crossed)
-			await this.events.emit(
-				tx,
-				"meter.limit_reached",
-				{
-					...this.event(after, evidence),
-					limit: this.decimal.value(after.limit, after.precision),
-				},
-				now,
-				this.visibility(evidence),
-			);
+			await this.limitEvent(tx, after, after.limit, evidence, now);
+	}
+
+	private async limitEvent(
+		tx: $Transaction,
+		after: $Meter,
+		limit: string,
+		evidence: $AuditInput,
+		now: Date,
+	) {
+		await this.events.emit(
+			tx,
+			"meter.limit_reached",
+			{
+				...this.event(after, evidence),
+				limit: this.decimal.value(limit, after.precision),
+			},
+			now,
+			this.visibility(evidence),
+		);
 	}
 
 	view(row: $Meter): $MeterView {

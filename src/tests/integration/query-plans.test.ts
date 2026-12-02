@@ -19,6 +19,7 @@ import { KeyGenerator } from "../../core/security/KeyGenerator";
 import { AuditService } from "../../plugins/audits/AuditService";
 import { LicenseDeletion } from "../../plugins/licenses/LicenseDeletion";
 import { LicenseService } from "../../plugins/licenses/LicenseService";
+import { readUsageSnapshot } from "../../plugins/licenses/UsageSnapshot";
 import {
 	LicenseView,
 	summaryColumns,
@@ -27,6 +28,7 @@ import { MeterService } from "../../plugins/licenses/MeterService";
 import { SettingsService } from "../../plugins/settings/SettingsService";
 import { EventService } from "../../plugins/webhooks/EventService";
 import { Eligibility } from "../../plugins/validate/Eligibility";
+import { validationSnapshot } from "../../plugins/validate/ValidationSnapshot";
 import type { $Principal } from "../../types/auth";
 import type { $Transaction } from "../../types/database";
 import type { $ResourceSort } from "../../types/query";
@@ -610,26 +612,36 @@ test("eligibility reads only parent policy fields, independent of parent metadat
 	if (!license?.groupId || !license.userId)
 		throw new Error("Expected linked eligibility fixture");
 	const checked = await observed(() =>
-		database.transaction((tx) =>
-			new Eligibility(settings, ip).check(
+		database.transaction(async (tx) => {
+			const policy = await readUsageSnapshot(
+				tx,
+				license.id,
+				root.id,
+				"no-existing-receipt",
+				undefined,
+				"127.0.0.1",
+			);
+			return new Eligibility(settings, ip).decide(
 				tx,
 				license,
 				{},
 				"127.0.0.1",
 				new Date(createdBase),
-			),
-		),
+				policy,
+			);
+		}),
 	);
 	expect(checked.result.code).toBe("VALID");
 	for (const table of ["groups", "users"]) {
 		const selections = checked.statements.filter((entry) =>
-			entry.sql.includes(`from "${table}"`),
+			entry.sql.includes(`join "${table}"`),
 		);
 		expect(selections).toHaveLength(1);
-		const selection = selections[0]?.sql.split(" from ")[0];
-		expect(selection).toContain("enabled");
-		expect(selection).not.toContain("metadata");
-		expect(selection).not.toContain("notes");
+		const selection = selections[0]?.sql;
+		expect(selection).toContain(`"${table}"."enabled"`);
+		expect(selection).toContain(`"${table}"."disabled_reason"`);
+		expect(selection).not.toContain(`"${table}"."metadata"`);
+		expect(selection).not.toContain(`"${table}"."notes"`);
 	}
 });
 
@@ -807,9 +819,9 @@ test("projection reuse separates schedules and request instants and preserves va
 		});
 		const validation = await new LicenseView(metering).validation(
 			tx,
-			license,
-			clock.now,
+			await validationSnapshot(tx, license.id, undefined, "127.0.0.1"),
 		);
+		if (!validation) throw new Error("Missing validation view");
 		expect(validation).not.toHaveProperty("notes");
 		expect(validation.group).not.toHaveProperty("notes");
 		expect(validation.user).not.toHaveProperty("notes");
@@ -897,3 +909,51 @@ test.skipIf(Bun.env.KZ_QUERY_PLAN_INDEX_PROBES !== "1")(
 	},
 	60000,
 );
+
+test("expiry and delivery history indexes support ordered scans without a sort", async () => {
+	await expect(
+		database.transaction(async (tx) => {
+			await tx.execute(sql`
+			insert into webhook_deliveries (
+				id, webhook_id, event_id, "global", endpoint_version, url, signing_key_id,
+				payload, state, terminal_at, expires_at, created_at
+			)
+			select gen_random_uuid(),
+				('00000000-0000-0000-0000-' || lpad((n % 100 + 1)::text, 12, '0'))::uuid,
+				gen_random_uuid(), true, 1, 'https://receiver.example/events', gen_random_uuid(),
+				'{}'::jsonb, 'succeeded', now(), now() + interval '1 day',
+				now() - (n / 8) * interval '1 second'
+			from generate_series(1, 8000) n`);
+			await tx.execute(sql`analyze webhook_deliveries`);
+			// Check ordered index paths. PostgreSQL can also choose a bitmap scan
+			// and sort for a small, scattered set of deliveries.
+			await tx.execute(sql`set local enable_bitmapscan = off`);
+
+			const plans = [
+				[
+					sql`select id from licenses order by expires_at asc nulls last, id asc limit 51`,
+					"licenses_expiry_idx",
+				],
+				[
+					sql`select id from licenses order by expires_at desc nulls last, id desc limit 51`,
+					"licenses_expiry_desc_idx",
+				],
+				[
+					sql`select id from webhook_deliveries order by created_at desc, id desc limit 51`,
+					"deliveries_created_idx",
+				],
+				[
+					sql`select id from webhook_deliveries where webhook_id = '00000000-0000-0000-0000-000000000001' order by created_at desc, id desc limit 51`,
+					"deliveries_webhook_idx",
+				],
+			] as const;
+			for (const [query, index] of plans) {
+				const rows = await tx.execute(sql`explain (costs off) ${query}`);
+				const plan = JSON.stringify(rows);
+				expect(plan).toContain(index);
+				expect(plan).not.toContain("Sort");
+			}
+			tx.rollback();
+		}),
+	).rejects.toBeInstanceOf(TransactionRollbackError);
+});

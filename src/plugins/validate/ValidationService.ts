@@ -1,9 +1,6 @@
-import { eq, sql } from "drizzle-orm";
-import { licenses } from "../../core/database/schema/licenses";
-import { SecretHasher } from "../../core/security/SecretHasher";
 import { InputPolicy } from "../../core/http/InputPolicy";
 import { HttpError } from "../../core/http/HttpError";
-import { Decision } from "./Decision";
+import { ValidationReader } from "./ValidationReader";
 import { Eligibility } from "./Eligibility";
 import { LicenseView } from "../licenses/LicenseView";
 import type { Database } from "../../core/database/Database";
@@ -16,19 +13,20 @@ import type { $ValidationInput } from "../../types/validation";
 import type { $RequestContext } from "../../types/http";
 
 export class ValidationService {
-	private readonly hasher = new SecretHasher();
-	private readonly eligibility;
-	private readonly view;
+	private readonly reader;
 	constructor(
-		private readonly database: Database,
+		database: Database,
 		private readonly redis: Redis,
 		settings: SettingsService,
 		ip: ClientIpResolver,
 		metering: MeterService,
 		private readonly failures: FailureAuditService,
 	) {
-		this.eligibility = new Eligibility(settings, ip);
-		this.view = new LicenseView(metering);
+		this.reader = new ValidationReader(
+			database,
+			new Eligibility(settings, ip),
+			new LicenseView(metering),
+		);
 	}
 	async validate(input: $ValidationInput, context: $RequestContext) {
 		new InputPolicy().jsonText(input);
@@ -38,38 +36,9 @@ export class ValidationService {
 		} catch {
 			throw new HttpError("SERVICE_UNAVAILABLE");
 		}
-		const result = await this.database.transaction(
-			async (tx) => {
-				const [license] = await tx
-					.select()
-					.from(licenses)
-					.where(eq(licenses.keyHash, this.hasher.hash(input.license)))
-					.for("share");
-				const [clock] = await tx
-					.select({ now: sql<Date>`clock_timestamp()` })
-					.from(sql`(values (1)) as clock`);
-				if (!clock) throw new Error("Database time unavailable");
-				const decision = license
-					? await this.eligibility.check(
-							tx,
-							license,
-							input,
-							context.clientIp,
-							clock.now,
-						)
-					: new Decision("LICENSE_INVALID");
-				return {
-					data: {
-						valid: decision.code === "VALID",
-						...decision.response(),
-						evaluatedAt: clock.now.toISOString(),
-						license: license
-							? await this.view.validation(tx, license, clock.now)
-							: null,
-					},
-				};
-			},
-			"read",
+		const result = await this.reader.read(
+			input,
+			context.clientIp,
 			context.deadlineAt,
 		);
 		if (!result.data.valid)

@@ -7,6 +7,7 @@ import { meters } from "../../core/database/schema/meters";
 import { licenses } from "../../core/database/schema/licenses";
 import type { $Transaction } from "../../types/database";
 import type { $License, $LicenseAdmin } from "../../types/licenses";
+import type { ValidationSnapshot } from "../validate/ValidationSnapshot";
 import type { MeterService } from "./MeterService";
 
 export const summaryColumns = {
@@ -20,7 +21,6 @@ export const summaryColumns = {
 	updatedAt: licenses.updatedAt,
 };
 
-/** Full bearer-visible projection. Credential digests never leave storage. */
 export class LicenseView {
 	constructor(private readonly metering: MeterService) {}
 	async read(
@@ -101,20 +101,56 @@ export class LicenseView {
 			registeredIps: addresses.map((entry) => entry.ip),
 		};
 	}
-	async validation(tx: $Transaction, row: $License, now: Date) {
-		const {
-			notes: _notes,
-			group,
-			user,
-			...license
-		} = await this.read(tx, row, now);
-		const publicGroup = group
-			? (({ notes: _notes, ...value }) => value)(group)
-			: null;
-		const publicUser = user
-			? (({ notes: _notes, ...value }) => value)(user)
-			: null;
-		return { ...license, group: publicGroup, user: publicUser };
+	async validation(
+		tx: $Transaction,
+		{ license: row, now, group, user, meters }: ValidationSnapshot,
+	) {
+		if (!row) return null;
+		const projected = await this.metering.projectMany(tx, meters, now);
+		return {
+			id: row.id,
+			enabled: row.enabled,
+			disabledReason: row.disabledReason,
+			groupId: row.groupId,
+			userId: row.userId,
+			group: group
+				? {
+						id: group.id,
+						name: group.name,
+						enabled: group.enabled,
+						metadata: group.metadata,
+						disabledReason: group.disabledReason,
+						keyFormat: group.keyFormat,
+						createdBy: group.createdBy,
+						updatedBy: group.updatedBy,
+						createdAt: group.createdAt.toISOString(),
+						updatedAt: group.updatedAt.toISOString(),
+					}
+				: null,
+			user: user
+				? {
+						id: user.id,
+						name: user.name,
+						enabled: user.enabled,
+						metadata: user.metadata,
+						disabledReason: user.disabledReason,
+						createdBy: user.createdBy,
+						updatedBy: user.updatedBy,
+						createdAt: user.createdAt.toISOString(),
+						updatedAt: user.updatedAt.toISOString(),
+					}
+				: null,
+			expiresAt: row.expiresAt?.toISOString() ?? null,
+			deviceLimit: row.deviceLimit,
+			ipLimit: row.ipLimit,
+			metadata: row.metadata,
+			keyFormat: row.keyFormat,
+			createdBy: row.createdBy,
+			updatedBy: row.updatedBy,
+			createdAt: row.createdAt.toISOString(),
+			updatedAt: row.updatedAt.toISOString(),
+			meters: projected,
+		};
 	}
 	summary(row: Pick<$License, keyof typeof summaryColumns>) {
 		return {

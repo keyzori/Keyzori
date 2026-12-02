@@ -7,6 +7,7 @@ export type ActivityOptions = {
 	pollIntervalMs?: number;
 	replayIntervalMs?: number;
 	batchBytes?: number;
+	auditPageBytes?: number;
 };
 
 export function activityOptions(options: ActivityOptions) {
@@ -19,6 +20,7 @@ export function activityOptions(options: ActivityOptions) {
 		pollIntervalMs: 1000,
 		replayIntervalMs: 25,
 		batchBytes: 131072,
+		auditPageBytes: 4 * 1024 * 1024,
 		...options,
 	};
 	for (const [key, number] of Object.entries(value))

@@ -54,7 +54,7 @@ export class MigrationService {
 		const history = await this.history(tx);
 		await this.runtimeAuthority(tx, true);
 		await tx.execute(sql`select pg_advisory_xact_lock(6284, 1)`);
-		await this.publicationState(tx);
+		await this.publicationState(tx, true);
 		return history;
 	}
 
@@ -114,6 +114,8 @@ export class MigrationService {
 				and not exists (select 1 from (values
 					('drizzle.__drizzle_migrations','hash','SELECT'),('drizzle.__drizzle_migrations','id','SELECT'),
 					('drizzle.__drizzle_migrations','created_at','SELECT'),('drizzle.__drizzle_migrations','name','SELECT'),
+					('public.settings','id','SELECT'),('public.settings','value','SELECT'),
+					('public.settings','version','SELECT'),
 					('public.event_state','id','SELECT'),('public.event_state','epoch','SELECT'),
 					('public.event_state','sequence','SELECT'),('public.event_state','retained_after','SELECT'),
 					('public.event_state','sequence','UPDATE'),('public.event_state','retained_after','UPDATE'),
@@ -127,6 +129,10 @@ export class MigrationService {
 				or pg_has_role(r.oid, 'pg_execute_server_program', 'USAGE') or pg_has_role(r.oid, 'pg_write_server_files', 'USAGE')
 				or pg_has_role(r.oid, 'pg_read_server_files', 'USAGE')
 				or has_database_privilege(r.oid,current_database(),'CREATE,TEMP')
+				or exists (select 1 from pg_database d where d.datname=current_database()
+					and pg_has_role(r.oid,d.datdba,'USAGE'))
+				or exists (select 1 from pg_namespace n where n.nspname in ('public','drizzle')
+					and pg_has_role(r.oid,n.nspowner,'USAGE'))
 				or has_schema_privilege(r.oid,'public','CREATE') or has_schema_privilege(r.oid,'drizzle','CREATE')
 				or exists (select 1 from pg_class c where c.relnamespace in ('public'::regnamespace,'drizzle'::regnamespace)
 					and c.relkind in ('r','p','S') and pg_has_role(r.oid, c.relowner,'USAGE'))
@@ -143,7 +149,7 @@ export class MigrationService {
 			);
 	}
 
-	private async publicationState(tx: $Transaction) {
+	private async publicationState(tx: $Transaction, restore = false) {
 		// Check high water, both edges of the retained range, and endpoint positions
 		// from one MVCC snapshot. The unique publication sequence indexes both edges.
 		const [row] = await tx.execute<{ valid: boolean }>(sql`
@@ -153,6 +159,7 @@ export class MigrationService {
 					(case when s.sequence>s.retained_after then s.retained_after+1 end)
 				and (select max(sequence) from public.activity_events) is not distinct from
 					(case when s.sequence>s.retained_after then s.sequence end)
+				and ${restore ? sql`(select count(*) from public.activity_events where sequence is not null) = s.sequence - s.retained_after` : sql`true`}
 				and not exists (select 1 from public.webhooks w where w.last_sequence>s.sequence
 					or (w.enabled and w.last_sequence<s.retained_after))) as valid`);
 		if (!row?.valid)

@@ -28,6 +28,19 @@ export class TestDatabase {
 		this.created = true;
 		if (migrate) await new MigrationService(this.database).run();
 	}
+	async waitForBlockedQuery(pattern: string) {
+		const deadline = performance.now() + 2500;
+		do {
+			const [row] = await this.database.client`select exists(
+				select 1 from pg_stat_activity where datname = current_database()
+				and wait_event_type = 'Lock' and query like ${pattern}) as blocked`;
+			if (row?.blocked) return;
+			await Bun.sleep(5);
+		} while (performance.now() < deadline);
+		throw new Error(
+			"Expected the fixture query to be waiting on a database lock",
+		);
+	}
 	/** Provision only inside the test-services runner's disposable cluster.
 	 * No schema migration is run; smoke tests invoke the actual CLI separately. */
 	async startWithRoles(): Promise<{

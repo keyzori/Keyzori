@@ -217,7 +217,7 @@ test("response schemas are checked before an envelope becomes a native Response"
 			check(responseValue, 200);
 			return Response.json(success(responseValue, "request"));
 		})
-		.error(({ error, request }) => boundary.error(error, request))
+		.onError(({ error, request }) => boundary.error(error, request))
 		.get("/bad", { response: schema }, () =>
 			JSON.parse('{"credential":"SECRET"}'),
 		)
@@ -237,11 +237,11 @@ test("response schemas are checked before an envelope becomes a native Response"
 
 test("body admission returns structured 413 before parsing an oversized request", async () => {
 	const app = new Elysia({ serve: { maxRequestBodySize: 16777216 } })
-		.request(({ request }) => {
+		.onRequest(({ request }) => {
 			boundary.start(request);
 		})
-		.parse(({ request }) => boundary.parse(request))
-		.error(({ error, request }) => boundary.error(error, request))
+		.onParse(({ request }) => boundary.parse(request))
+		.onError(({ error, request }) => boundary.error(error, request))
 		.post("/", { body: t.Unknown() }, () => ({ accepted: true }))
 		.listen({ hostname: "127.0.0.1", port: 0 });
 	try {

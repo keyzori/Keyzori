@@ -1,6 +1,7 @@
 import { and, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { apiKeys } from "../database/schema/apiKeys";
+import { ReadBatch } from "../database/ReadBatch";
 import { apiKeyGrantIds } from "./apiKeyGrants";
 import { SecretHasher } from "../security/SecretHasher";
 import { ScopeService } from "./ScopeService";
@@ -11,6 +12,7 @@ import type { $Transaction } from "../../types/database";
 import type { $ApiKey } from "../../types/apiKeys";
 
 type ApiPrincipal = Extract<$Principal, { kind: "api" }>;
+type KeySnapshot = { key: $ApiKey; groupIds: string[]; now: Date };
 type CredentialEvidence =
 	| Extract<$Principal, { kind: "root" }>
 	| (Pick<ApiPrincipal, "kind" | "id" | "credentialHash"> &
@@ -29,6 +31,18 @@ export class AuthService {
 	private readonly hasher = new SecretHasher();
 	private readonly scopes = new ScopeService();
 	private readonly masterHash;
+	private readonly credentials = new ReadBatch<string, KeySnapshot | undefined>(
+		(ids, deadline) =>
+			this.database.transaction(
+				async (tx) => {
+					const rows = await this.snapshots(tx, [...new Set(ids)]);
+					const byId = new Map(rows.map((row) => [row.key.id, row]));
+					return ids.map((id) => byId.get(id));
+				},
+				"read",
+				deadline,
+			),
+	);
 	constructor(
 		private readonly database: Pick<Database, "transaction">,
 		master: string,
@@ -51,24 +65,21 @@ export class AuthService {
 			/^kz_key_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})_([a-f0-9]{64})$/.exec(
 				credential,
 			);
-		const id = parsed?.[1];
+		const id = parsed?.[1]?.toLowerCase();
 		const secret = parsed?.[2];
 		if (!id || !secret) throw new HttpError("UNAUTHORIZED");
+		const snapshot = await this.credentials.get(id, deadlineAt);
+		const principal = this.verify(snapshot, secret);
+		if (snapshot && !this.touchDue(snapshot)) return principal;
+		// Attribution is a write. Recheck the credential and its grants in the
+		// caller's own transaction before touching a key last used a minute ago.
 		return this.database.transaction(
 			async (tx) => {
-				const [snapshot] = await tx
-					.select({ key: apiKeys, groupIds: apiKeyGrantIds })
-					.from(apiKeys)
-					.where(eq(apiKeys.id, id));
-				if (!snapshot || !this.hasher.matches(secret, snapshot.key.secretHash))
-					throw new HttpError("UNAUTHORIZED");
-				const { key, groupIds } = snapshot;
-				const now = await this.now(tx);
-				this.active(key, now);
-				if (
-					!key.lastUsedAt ||
-					now.getTime() - key.lastUsedAt.getTime() >= 60000
-				)
+				const [current] = await this.snapshots(tx, [id]);
+				if (!current) throw new HttpError("UNAUTHORIZED");
+				const verified = this.verify(current, secret);
+				const { key, now } = current;
+				if (this.touchDue(current))
 					await tx
 						.update(apiKeys)
 						.set({ lastUsedAt: now })
@@ -82,11 +93,30 @@ export class AuthService {
 								),
 							),
 						);
-				return this.principal(key, groupIds);
+				return verified;
 			},
 			"read",
 			deadlineAt,
 		);
+	}
+	private snapshots(tx: $Transaction, ids: string[]) {
+		return tx
+			.select({
+				key: apiKeys,
+				groupIds: apiKeyGrantIds,
+				now: sql<Date>`clock_timestamp()`,
+			})
+			.from(apiKeys)
+			.where(inArray(apiKeys.id, ids));
+	}
+	private verify(snapshot: KeySnapshot | undefined, secret: string) {
+		if (!snapshot || !this.hasher.matches(secret, snapshot.key.secretHash))
+			throw new HttpError("UNAUTHORIZED");
+		this.active(snapshot.key, snapshot.now);
+		return this.principal(snapshot.key, snapshot.groupIds);
+	}
+	private touchDue({ key, now }: KeySnapshot) {
+		return !key.lastUsedAt || now.getTime() - key.lastUsedAt.getTime() >= 60000;
 	}
 
 	/**
@@ -100,22 +130,33 @@ export class AuthService {
 		scope: string,
 	): Promise<$Principal> {
 		if (principal.kind === "root") return principal;
-		const [snapshot] = await tx
-			.select()
+		const credential = and(
+			eq(apiKeys.id, principal.id),
+			eq(apiKeys.secretHash, principal.credentialHash),
+		);
+		const lock = tx
+			.select({ id: apiKeys.id })
 			.from(apiKeys)
-			.where(eq(apiKeys.id, principal.id))
+			.where(credential)
 			.for("share");
-		if (!snapshot || snapshot.secretHash !== principal.credentialHash)
-			throw new HttpError("UNAUTHORIZED");
-		this.active(snapshot, await this.now(tx));
-		// A locking SELECT may wait through a concurrent UPDATE under READ COMMITTED.
-		// Fetch grants in the *next* statement, after the lock is actually held.
-		const [grants] = await tx
-			.select({ groupIds: apiKeyGrantIds })
+		const snapshot = tx
+			.select({
+				key: apiKeys,
+				groupIds: apiKeyGrantIds,
+				now: sql<Date>`clock_timestamp()`,
+			})
 			.from(apiKeys)
-			.where(eq(apiKeys.id, snapshot.id));
-		if (!grants) throw new HttpError("UNAUTHORIZED");
-		const current = this.principal(snapshot, grants.groupIds);
+			.where(credential);
+		// Bun executes the two statements in order on the reserved connection.
+		// READ COMMITTED takes the grant snapshot after any wait for rotation or revocation.
+		const [[locked], [row]] = await Promise.all([
+			lock.execute(),
+			snapshot.execute(),
+		]);
+		if (!locked || !row || row.key.secretHash !== principal.credentialHash)
+			throw new HttpError("UNAUTHORIZED");
+		this.active(row.key, row.now);
+		const current = this.principal(row.key, row.groupIds);
 		this.require(current, scope);
 		return current;
 	}
@@ -161,20 +202,12 @@ export class AuthService {
 			kind: "api",
 			id: key.id,
 			name: key.name,
-			scopes: key.scopes,
+			scopes: [...key.scopes],
 			credentialHash: key.secretHash,
 			grantGeneration: String(key.grantGeneration),
-			expiresAt: key.expiresAt,
+			expiresAt: key.expiresAt && new Date(key.expiresAt),
 			allGroups: key.allGroups,
-			groupIds,
+			groupIds: [...groupIds],
 		};
-	}
-
-	private async now(tx: $Transaction) {
-		const [clock] = await tx
-			.select({ now: sql<Date>`clock_timestamp()` })
-			.from(sql`(values (1)) as clock`);
-		if (!clock) throw new Error("Database time unavailable");
-		return clock.now;
 	}
 }

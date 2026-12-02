@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { TestContext } from "../fixtures/TestContext";
 import { ActivityService } from "../../plugins/activity/ActivityService";
+import { audits } from "../../core/database/schema/audits";
 import { activityEvents } from "../../core/database/schema/events";
 import type { $Operation } from "../../types/operation";
 import type { $EventEnvelope } from "../../types/webhooks";
@@ -341,4 +342,54 @@ test("backlog reports measured transport bytes only when every active socket sup
 		activity.close(unknown.transport.id);
 	}
 	expect((await activity.backlog()).transportBufferedBytes).toBe(0);
+});
+
+test("audit history applies the configured limit and pages oversized evidence intact", async () => {
+	const createdAt = new Date("2099-01-01T00:00:00Z");
+	const snapshot = { text: "\u00e9".repeat(2000) };
+	const records = [undefined, snapshot, { text: "last" }].map((after) => ({
+		id: Bun.randomUUIDv7(),
+		action: "group.update",
+		actor: { kind: "system" as const, id: "fixture", name: "Fixture" },
+		targetType: "group",
+		requestId: "fixture",
+		createdAt,
+		after,
+	}));
+	await context.database.orm.insert(audits).values(records);
+	const bounded = new ActivityService(
+		context.database,
+		context.auth,
+		context.redis,
+		[],
+		100,
+		{ auditPageBytes: 4096 },
+		undefined,
+		{
+			read: async () => ({
+				...(await context.settings.read()),
+				defaultPageLimit: 2,
+			}),
+		},
+	);
+	const params = new URLSearchParams({
+		createdAfter: "2098-01-01T00:00:00Z",
+		direction: "asc",
+	});
+	const first = await bounded.history(params, context.operation());
+	expect(first.pageLimit).toBe(2);
+	expect(first.data.map(({ id }) => id)).toEqual([records[0]!.id]);
+	expect(first.nextCursor).toBeString();
+	params.set("cursor", first.nextCursor!);
+	params.set("limit", "3");
+	const second = await bounded.history(params, context.operation());
+	expect(second.pageLimit).toBe(3);
+	expect(second.data.map(({ id, after }) => ({ id, after }))).toEqual([
+		{ id: records[1]!.id, after: snapshot },
+	]);
+	expect(second.nextCursor).toBeString();
+	params.set("cursor", second.nextCursor!);
+	const third = await bounded.history(params, context.operation());
+	expect(third.data.map(({ id }) => id)).toEqual([records[2]!.id]);
+	expect(third.nextCursor).toBeNull();
 });

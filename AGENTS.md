@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-Keyzori is an internal licence-key management API for developers. It uses Bun, Elysia 2 beta, Drizzle, PostgreSQL and Redis. Groups organise keys; they are not application feature entitlements. Do not add a Keyzori dashboard.
+Keyzori is an internal licence-key management API for developers. It uses Bun, Elysia 2 release candidate, Drizzle, PostgreSQL and Redis. Groups organise keys; they are not application feature entitlements. Do not add a Keyzori dashboard.
 
 ## Structure
 

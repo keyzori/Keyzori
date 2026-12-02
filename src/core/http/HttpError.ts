@@ -21,3 +21,12 @@ export class HttpError extends Error {
 		};
 	}
 }
+
+export class DatabaseFailure extends HttpError {
+	constructor(
+		readonly diagnosticCause:
+			"TIMEOUT" | "DATABASE_CAPACITY" | "CONNECTION_FAILED",
+	) {
+		super("SERVICE_UNAVAILABLE");
+	}
+}

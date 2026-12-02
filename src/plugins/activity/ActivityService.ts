@@ -11,6 +11,7 @@ import {
 	sql,
 } from "drizzle-orm";
 import type { Database } from "../../core/database/Database";
+import type { SettingsService } from "../settings/SettingsService";
 import type { AuthService } from "../../core/auth/AuthService";
 import type { Redis } from "../../core/redis/Redis";
 import { activityEvents, eventState } from "../../core/database/schema/events";
@@ -76,6 +77,8 @@ export class ActivityService {
 		private readonly metrics?: Pick<Metrics, "setGauge"> & {
 			streamBackpressureClose?(): void;
 		},
+		private readonly settings?: Pick<SettingsService, "read">,
+		private readonly publicationDatabase = database,
 	) {
 		this.options = activityOptions(options);
 		if (!Number.isSafeInteger(maxStreams) || maxStreams < 1)
@@ -86,39 +89,45 @@ export class ActivityService {
 	}
 
 	/** Short serialized publication; never includes domain mutations or network sends. */
-	async publish(limit = 100) {
+	async publish(limit = 100, deadlineAt?: number) {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
 			throw new RangeError("Invalid publication batch limit");
-		return this.database.transaction(async (tx) => {
-			const [state] = await tx
-				.select()
-				.from(eventState)
-				.where(eq(eventState.id, 1))
-				.for("update");
-			if (!state) throw new Error("Event state unavailable");
-			const pending = await tx
-				.select({ id: activityEvents.id })
-				.from(activityEvents)
-				.where(isNull(activityEvents.sequence))
-				.orderBy(asc(activityEvents.ordinal))
-				.limit(limit);
-			const [clock] = await tx
-				.select({ now: sql<Date>`clock_timestamp()` })
-				.from(sql`(values (1)) as clock`);
-			if (!clock) throw new Error("Database time unavailable");
-			let sequence = state.sequence;
-			for (const event of pending)
-				await tx
-					.update(activityEvents)
-					.set({ sequence: ++sequence, publishedAt: clock.now })
-					.where(eq(activityEvents.id, event.id));
-			if (pending.length)
-				await tx
-					.update(eventState)
-					.set({ sequence })
-					.where(eq(eventState.id, 1));
-			return pending.length;
-		});
+		return this.publicationDatabase.transaction(
+			async (tx) => {
+				const [state] = await tx
+					.select()
+					.from(eventState)
+					.where(eq(eventState.id, 1))
+					.for("update");
+				if (!state) throw new Error("Event state unavailable");
+				const [batch] = await tx.execute<{ count: number }>(sql`
+				with pending as (
+					select id, ordinal from ${activityEvents}
+					where sequence is null order by ordinal limit ${limit}
+				), numbered as (
+					select id, row_number() over (order by ordinal) as position from pending
+				), clock as materialized (
+					select clock_timestamp() as now
+				), published as (
+					update ${activityEvents} as event
+					set sequence = ${state.sequence.toString()}::bigint + numbered.position,
+						published_at = clock.now
+					from numbered cross join clock where event.id = numbered.id
+					returning 1
+				)
+				select count(*)::integer as count from published
+			`);
+				if (!batch) throw new Error("Publication count unavailable");
+				if (batch.count)
+					await tx
+						.update(eventState)
+						.set({ sequence: state.sequence + BigInt(batch.count) })
+						.where(eq(eventState.id, 1));
+				return batch.count;
+			},
+			"read",
+			deadlineAt,
+		);
 	}
 
 	/**
@@ -165,7 +174,7 @@ export class ActivityService {
 	}
 
 	/** Privileged operational gauges; no event payloads or resource identifiers. */
-	async backlog(deadlineAt = Date.now() + 5000) {
+	async backlog(deadlineAt = Date.now() + 5000, retentionMs?: number) {
 		const result = await this.database.transaction(
 			async (tx) => {
 				const [backlog] = await tx
@@ -176,7 +185,19 @@ export class ActivityService {
 					.from(activityEvents)
 					.where(isNull(activityEvents.sequence));
 				if (!backlog) throw new Error("Event backlog unavailable");
-				return backlog;
+				if (retentionMs === undefined)
+					return { ...backlog, oldestEligibleSeconds: 0 };
+				const [sample] = await tx.execute<{ age: number }>(sql`
+					select coalesce((
+						select greatest(0, extract(epoch from statement_timestamp() - published_at))
+						from ${activityEvents} join ${eventState}
+							on activity_events.sequence = event_state.retained_after + 1
+						where activity_events.sequence <= coalesce(
+							(select min(last_sequence) from ${webhooks} where enabled), event_state.sequence
+						) and published_at < statement_timestamp() - ${retentionMs} * interval '1 millisecond'
+					), 0)::float8 as age
+				`);
+				return { ...backlog, oldestEligibleSeconds: sample?.age ?? 0 };
 			},
 			"read",
 			deadlineAt,
@@ -268,7 +289,7 @@ export class ActivityService {
 				let retainedAfter = state.retainedAfter;
 				for (const candidate of candidates) {
 					if (
-						!candidate.sequence ||
+						candidate.sequence !== retainedAfter + 1n ||
 						!candidate.publishedAt ||
 						candidate.publishedAt.getTime() >= before
 					)
@@ -333,6 +354,13 @@ export class ActivityService {
 					: state.retainedAfter;
 				if (after > state.sequence || after < state.retainedAfter)
 					throw new HttpError("CURSOR_EXPIRED");
+				if (after === state.sequence)
+					return {
+						data: [],
+						pageLimit: limit,
+						cursor: this.encode(state.epoch, after, binding),
+						hasMore: false,
+					};
 				const rows = await tx
 					.select()
 					.from(activityEvents)
@@ -397,42 +425,76 @@ export class ActivityService {
 						createdAt: audits.createdAt,
 						updatedAt: audits.createdAt,
 					},
-					50,
+					(await this.settings?.read(tx))?.defaultPageLimit ?? 50,
 				);
+				// Legacy webhook evidence can contain a secret in the destination URL.
+				const projection = {
+					...getColumns(audits),
+					before: sql<
+						typeof audits.$inferSelect.before
+					>`case when ${audits.targetType} = 'webhook' then ${audits.before} - 'url' else ${audits.before} end`,
+					after: sql<
+						typeof audits.$inferSelect.after
+					>`case when ${audits.targetType} = 'webhook' then ${audits.after} - 'url' else ${audits.after} end`,
+				};
+				const candidates = tx.$with("audit_candidates").as(
+					tx
+						.select({
+							id: audits.id,
+							position:
+								sql`row_number() over (order by ${sql.join(query.order, sql`, `)})`.as(
+									"position",
+								),
+						})
+						.from(audits)
+						.where(
+							and(
+								query.where,
+								this.auth.groupFilter(principal, audits.groupId),
+								principal.kind === "api" && !principal.allGroups
+									? and(
+											eq(audits.global, false),
+											// These combined before/after records include the
+											// ungrouped side, even on legacy immutable rows.
+											notInArray(audits.action, [
+												"license.group_deleted",
+												"license.group_detached",
+											]),
+										)
+									: undefined,
+								historicalGroupFilter(principal, audits),
+							),
+						)
+						.orderBy(...query.order)
+						.limit(query.limit + 1),
+				);
+				const sized = tx.$with("audit_sizes").as(
+					tx
+						.select({
+							id: candidates.id,
+							position: candidates.position,
+							total: sql<number>`count(*) over ()::integer`.as("total"),
+							// JSON array punctuation plus a conservative allowance for all
+							// field names per row. Reserve response framing separately.
+							bytes:
+								sql`sum(octet_length(jsonb_build_array(${sql.join(Object.values(projection), sql`, `)})::text) + 512)
+							over (order by ${candidates.position})`.as("bytes"),
+						})
+						.from(candidates)
+						.innerJoin(audits, eq(audits.id, candidates.id))
+						.where(lte(candidates.position, query.limit)),
+				);
+				const lookahead = sql<boolean>`exists (select 1 from ${candidates} where position > ${query.limit})`;
 				const rows = await tx
-					.select({
-						...getColumns(audits),
-						// Legacy webhook evidence can contain a token in the destination
-						// path or query. Remove that field even for operator history.
-						before: sql<
-							typeof audits.$inferSelect.before
-						>`case when ${audits.targetType} = 'webhook' then ${audits.before} - 'url' else ${audits.before} end`,
-						after: sql<
-							typeof audits.$inferSelect.after
-						>`case when ${audits.targetType} = 'webhook' then ${audits.after} - 'url' else ${audits.after} end`,
-					})
-					.from(audits)
+					.with(candidates, sized)
+					.select({ ...projection, total: sized.total, lookahead })
+					.from(sized)
+					.innerJoin(audits, eq(audits.id, sized.id))
 					.where(
-						and(
-							query.where,
-							this.auth.groupFilter(principal, audits.groupId),
-							principal.kind === "api" && !principal.allGroups
-								? and(
-										eq(audits.global, false),
-										// These combined before/after records include the
-										// ungrouped side, even on legacy immutable rows.
-										notInArray(audits.action, [
-											"license.group_deleted",
-											"license.group_detached",
-										]),
-									)
-								: undefined,
-							historicalGroupFilter(principal, audits),
-						),
+						sql`${sized.position} = 1 or ${sized.bytes} <= ${this.options.auditPageBytes - 1024}`,
 					)
-					.orderBy(...query.order)
-					.limit(query.limit + 1);
-				const data = rows.slice(0, query.limit);
+					.orderBy(sized.position);
+				const data = rows.map(({ total, lookahead, ...row }) => row);
 				const last = data.at(-1);
 				return {
 					data: data.map((row) => ({
@@ -441,7 +503,7 @@ export class ActivityService {
 					})),
 					pageLimit: query.limit,
 					nextCursor:
-						rows.length > query.limit && last
+						last && (rows[0]?.lookahead || rows.length < rows[0]!.total)
 							? query.cursor({ ...last, updatedAt: last.createdAt })
 							: null,
 				};

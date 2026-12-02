@@ -78,8 +78,12 @@ test("webhook collection/detail routes have stable shapes and reject legacy id s
 				: { data: [delivery], nextCursor: null, pageLimit: 50 },
 	};
 	const app = new Elysia({ normalize: false })
-		.error("global", ValidationError, () => new Response(null, { status: 400 }))
-		.error(
+		.onError(
+			"global",
+			ValidationError,
+			() => new Response(null, { status: 400 }),
+		)
+		.onError(
 			"global",
 			HttpError,
 			({ error }) => new Response(null, { status: error.status }),

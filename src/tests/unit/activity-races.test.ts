@@ -1,6 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
 import { ActivityService } from "../../plugins/activity/ActivityService";
 import { AuthService } from "../../core/auth/AuthService";
+import { activityEvents, eventState } from "../../core/database/schema/events";
+import type { $Transaction } from "../../types/database";
 import type { Database } from "../../core/database/Database";
 import type { $Operation } from "../../types/operation";
 import type { ActivityOptions } from "../../plugins/activity/options";
@@ -215,4 +217,51 @@ test("an early subscribe waits for lease admission before reading or sending eve
 		service.stop();
 		read.mockRestore();
 	}
+});
+
+test("caught-up subscription checks its locked watermark without querying events", async () => {
+	const state = {
+		epoch: fixtureWatermark.epoch,
+		sequence: 8n,
+		retainedAfter: 0n,
+	};
+	let eventReads = 0;
+	const tx = {
+		select: () => ({
+			from: (table: unknown) => {
+				if (table === eventState)
+					return { where: () => ({ for: async () => [state] }) };
+				expect(table).toBe(activityEvents);
+				eventReads++;
+				return {
+					where: () => ({ orderBy: () => ({ limit: async () => [] }) }),
+				};
+			},
+		}),
+	} as unknown as $Transaction;
+	const store: Pick<Database, "transaction"> = {
+		transaction: (work) => work(tx),
+	};
+	const authority = new AuthService(store, "fixture");
+	const authorize = spyOn(authority, "authorize");
+	const service = new ActivityService(store, authority, {
+		send: async () => 1,
+	});
+	const {
+		data: { cursor },
+	} = await service.watermark(operation, true);
+	const params = new URLSearchParams({ cursor });
+	expect(await service.read(params, operation, true, cursor)).toEqual({
+		cursor,
+		data: [],
+		hasMore: false,
+		pageLimit: 50,
+	});
+	expect(eventReads).toBe(0);
+	expect(authorize).toHaveBeenCalledTimes(2);
+	state.sequence++;
+	expect((await service.read(params, operation, true, cursor)).cursor).not.toBe(
+		cursor,
+	);
+	expect(eventReads).toBe(1);
 });

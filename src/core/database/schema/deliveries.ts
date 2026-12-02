@@ -71,7 +71,12 @@ export const deliveries = pgTable(
 		index("deliveries_terminal_retention_idx")
 			.on(table.terminalAt, table.id)
 			.where(sql`${table.state} in ('succeeded','failed','cancelled')`),
-		index("deliveries_webhook_idx").on(table.webhookId, table.createdAt),
+		index("deliveries_webhook_idx").on(
+			table.webhookId,
+			table.createdAt,
+			table.id,
+		),
+		index("deliveries_created_idx").on(table.createdAt, table.id),
 		check(
 			"deliveries_terminal_check",
 			sql`(${table.state} in ('succeeded','failed','cancelled')) = (${table.terminalAt} is not null) and ((${table.terminalAt} is null) = (${table.secretCiphertext} is not null))`,

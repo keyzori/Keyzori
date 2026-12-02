@@ -7,7 +7,7 @@ import { healthRoutes } from "./plugins/health/index";
 import { groupRoutes } from "./plugins/groups/index";
 import { activityRoutes } from "./plugins/activity/index";
 import { responseValidator, success } from "./core/http/Response";
-import { assertOperations, operationFor } from "./core/http/operations";
+import { assertOperations } from "./core/http/operations";
 import { HttpError } from "./core/http/HttpError";
 import { licenseRoutes } from "./plugins/licenses/index";
 import { usageHistoryRoutes } from "./plugins/licenses/routes/usage-history";
@@ -28,6 +28,7 @@ export const createApp = (
 	metrics: Metrics,
 ) => {
 	const boundary = new HttpBoundary(tracker, logger, validateResponse);
+	const capacityError = new HttpError("SERVICE_UNAVAILABLE");
 	const origins = new ValidateCors(services.settings);
 	const responseChecks = new Map<
 		string,
@@ -45,24 +46,20 @@ export const createApp = (
 			"X-Content-Type-Options": "nosniff",
 			"Referrer-Policy": "no-referrer",
 		})
-		.request(async ({ request, set, server }) => {
+		.onRequest(async ({ request, set, server }) => {
 			const context = tracker.begin(request);
 			set.headers["X-Request-Id"] = context.requestId;
-			await services.requests.admit(
-				request,
-				server?.requestIP(request)?.address ?? null,
-			);
-			const policy = operationFor(
-				request.method,
-				new URL(request.url).pathname,
-			);
+			const peer = server?.requestIP(request)?.address ?? null;
+			const admission = services.requests.admit(request, peer);
+			if (admission === false) {
+				set.status = capacityError.status;
+				return boundary.error(capacityError, request);
+			}
+			await admission;
+			const policy = tracker.operation(request);
 			if (!policy) throw new HttpError("NOT_FOUND");
 			if (policy.access !== "public")
-				await services.requests.authorize(
-					request,
-					server?.requestIP(request)?.address ?? null,
-					policy.access,
-				);
+				await services.requests.authorize(request, peer, policy.access);
 			boundary.start(request);
 			await origins.prepare(request, context.deadlineAt);
 		})
@@ -77,7 +74,7 @@ export const createApp = (
 				maxAge: 0,
 			}),
 		)
-		.parse(({ request }) => boundary.parse(request))
+		.onParse(({ request }) => boundary.parse(request))
 		.mapResponse(({ responseValue, request, set }) => {
 			if (
 				responseValue instanceof Response ||
@@ -94,7 +91,7 @@ export const createApp = (
 				{ status },
 			);
 		})
-		.error(({ error, request, set }) => {
+		.onError(({ error, request, set }) => {
 			const response = boundary.error(error, request);
 			set.headers["X-Request-Id"] = tracker.begin(request).requestId;
 			set.status = response.status;
@@ -119,7 +116,7 @@ export const createApp = (
 		value: unknown,
 		status: number,
 	): void {
-		const policy = operationFor(request.method, new URL(request.url).pathname);
+		const policy = tracker.operation(request);
 		if (!policy) throw new Error("Response from an undeclared operation");
 		const key = `${policy.method}:${policy.path}`;
 		let check = responseChecks.get(key);

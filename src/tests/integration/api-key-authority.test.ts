@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { eq } from "drizzle-orm";
+import { NoopLogger, type Logger } from "drizzle-orm/logger";
 import { apiKeys } from "../../core/database/schema/apiKeys";
+import { apiKeyGroups } from "../../core/database/schema/apiKeyGroups";
 import { groups } from "../../core/database/schema/groups";
 import { TestContext } from "../fixtures/TestContext";
 import { KeyGenerator } from "../../core/security/KeyGenerator";
@@ -77,6 +79,33 @@ test("new API keys have no authority and cannot elevate themselves", async () =>
 			{ ...context.operation(), principal },
 		),
 	).rejects.toMatchObject({ code: "FORBIDDEN" });
+});
+
+test("a batched key lookup verifies each caller's secret and returns separate grants", async () => {
+	const issued = await key();
+	await context.apiKeys.update(
+		{
+			ids: [issued.data.id],
+			changes: { scopes: ["licenses:read"], allGroups: true },
+		},
+		context.operation(),
+	);
+	const valid = `Bearer ${issued.credential}`;
+	await context.auth.authenticate(valid);
+	const wrong = new KeyGenerator().api(issued.data.id).credential;
+	const [first, invalid, second] = await Promise.allSettled([
+		context.auth.authenticate(valid),
+		context.auth.authenticate(`Bearer ${wrong}`),
+		context.auth.authenticate(valid),
+	]);
+	expect(invalid).toMatchObject({
+		status: "rejected",
+		reason: { code: "UNAUTHORIZED" },
+	});
+	if (first.status !== "fulfilled" || second.status !== "fulfilled")
+		throw new Error("Concurrent valid credentials must authenticate");
+	expect(first.value.scopes).not.toBe(second.value.scopes);
+	expect(second.value.scopes).toEqual(["licenses:read"]);
 });
 
 test("grant revocation waits for an authorized mutation and rejects later work from the admitted principal", async () => {
@@ -199,6 +228,58 @@ test("group grants filter reads and current grants replace admission snapshots",
 			context.auth.authorize(tx, principal, "licenses:read"),
 		),
 	).rejects.toMatchObject({ code: "FORBIDDEN" });
+});
+
+test("grant reads queue behind the credential lock and see the committed revocation", async () => {
+	const issued = await key();
+	await context.apiKeys.update(
+		{ ids: [issued.data.id], changes: { scopes: ["licenses:read"] } },
+		context.operation(),
+	);
+	const groupId = Bun.randomUUIDv7();
+	await context.database.orm
+		.insert(apiKeyGroups)
+		.values({ apiKeyId: issued.data.id, groupId });
+	const principal = await context.auth.authenticate(
+		`Bearer ${issued.credential}`,
+	);
+	expect(() => context.auth.requireGroup(principal, groupId)).not.toThrow();
+	const held = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const writer = context.database.orm.transaction(async (tx) => {
+		await tx
+			.select({ id: apiKeys.id })
+			.from(apiKeys)
+			.where(eq(apiKeys.id, issued.data.id))
+			.for("update");
+		await tx
+			.delete(apiKeyGroups)
+			.where(eq(apiKeyGroups.apiKeyId, issued.data.id));
+		held.resolve();
+		await release.promise;
+	});
+	await held.promise;
+	const sent: string[] = [];
+	const logger: Logger = NoopLogger.prototype;
+	const logged = spyOn(logger, "logQuery").mockImplementation((query) => {
+		if (!query.includes('"api_keys"')) return;
+		if (query.includes("for share")) sent.push("lock");
+		else if (query.includes('"api_key_groups"')) sent.push("grants");
+	});
+	const authorization = context.database.transaction((tx) =>
+		context.auth.authorize(tx, principal, "licenses:read"),
+	);
+	try {
+		await context.fixture.waitForBlockedQuery('%from "api_keys"%for share%');
+		expect(sent).toEqual(["lock", "grants"]);
+	} finally {
+		release.resolve();
+		logged.mockRestore();
+		await Promise.allSettled([writer, authorization]);
+	}
+	await writer;
+	const current = await authorization;
+	expect(() => context.auth.requireGroup(current, groupId)).toThrow();
 });
 
 test("rotation, disable and expiry invalidate already authenticated principals", async () => {

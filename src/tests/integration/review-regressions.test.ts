@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { meters } from "../../core/database/schema/meters";
 import { audits } from "../../core/database/schema/audits";
@@ -6,7 +6,9 @@ import { licenses } from "../../core/database/schema/licenses";
 import { receipts } from "../../core/database/schema/receipts";
 import { activityEvents } from "../../core/database/schema/events";
 import { Replay } from "../../core/security/Replay";
+import { LicenseContext } from "../../plugins/licenses/LicenseContext";
 import { TestContext } from "../fixtures/TestContext";
+import { waitForGate } from "../fixtures/waitForGate";
 
 const context = new TestContext();
 beforeAll(() => context.start());
@@ -69,6 +71,51 @@ test("licence reads project due balances without resetting or creating audit his
 			.from(audits)
 			.where(eq(audits.targetId, issued.data.id)),
 	).toHaveLength(before.length);
+});
+
+test("administrative licence detail waits for a charge before reading its meter projection", async () => {
+	const issued = await scheduled();
+	const written = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const clock = spyOn(LicenseContext.prototype, "now");
+	const increment = context.meters.increment.bind(context.meters);
+	const gate = spyOn(context.meters, "increment").mockImplementation(
+		async (tx, requested) => {
+			const result = await increment(tx, requested);
+			written.resolve();
+			await release.promise;
+			return result;
+		},
+	);
+	const charge = context.licenses.consume(
+		{ licenseId: issued.data.id, usage: { uses: "3" } },
+		context.operation(),
+	);
+	let detail: ReturnType<typeof context.licenses.read> | undefined;
+	try {
+		await waitForGate(written.promise, charge);
+		detail = context.licenses.read(
+			new URLSearchParams({ id: issued.data.id }),
+			context.operation(),
+		);
+		await waitForGate(
+			context.fixture.waitForBlockedQuery("%pg_advisory_xact_lock_shared%"),
+			detail,
+		);
+		expect(clock).not.toHaveBeenCalled();
+		release.resolve();
+		await charge;
+		expect((await detail).data).toMatchObject({
+			id: issued.data.id,
+			meters: [{ name: "uses", value: "3" }],
+		});
+		expect(clock).toHaveBeenCalledTimes(1);
+	} finally {
+		release.resolve();
+		await Promise.allSettled([charge, detail]);
+		gate.mockRestore();
+		clock.mockRestore();
+	}
 });
 
 test("editing a due schedule applies the old reset before disabling that schedule", async () => {
@@ -217,10 +264,6 @@ test("idempotency expiry is evaluated after waiting for its command lock", async
 	const input = { ids: [issued.data.id] };
 	await context.licenses.disable(input, operation);
 	await context.licenses.enable(input, context.operation());
-	await context.database.orm
-		.update(receipts)
-		.set({ expiresAt: new Date(Date.now() + 200) })
-		.where(eq(receipts.key, operation.idempotencyKey ?? ""));
 	const acquired = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const blocker = context.database.transaction(async (tx) => {
@@ -239,7 +282,11 @@ test("idempotency expiry is evaluated after waiting for its command lock", async
 		},
 	);
 	try {
-		await Bun.sleep(300);
+		await context.fixture.waitForBlockedQuery("%pg_advisory_xact_lock%");
+		await context.database.orm
+			.update(receipts)
+			.set({ expiresAt: sql`date_trunc('milliseconds', clock_timestamp())` })
+			.where(eq(receipts.key, operation.idempotencyKey ?? ""));
 	} finally {
 		release.resolve();
 		await blocker;
@@ -269,16 +316,19 @@ test("counter adjustments use database time after waiting for the licence lock",
 		await release.promise;
 	});
 	await acquired.promise;
-	await context.database.orm
-		.update(meters)
-		.set({ value: "5", nextResetAt: new Date(Date.now() + 150) })
-		.where(eq(meters.licenseId, issued.data.id));
 	const adjustment = context.licenses.adjust(
 		{ ids: [issued.data.id], name: "uses", action: "increment", value: "1" },
 		context.operation(),
 	);
 	try {
-		await Bun.sleep(250);
+		await context.fixture.waitForBlockedQuery("%licenses%for update%");
+		await context.database.orm
+			.update(meters)
+			.set({
+				value: "5",
+				nextResetAt: sql`date_trunc('milliseconds', clock_timestamp())`,
+			})
+			.where(eq(meters.licenseId, issued.data.id));
 	} finally {
 		release.resolve();
 		await blocker;

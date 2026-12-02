@@ -8,6 +8,30 @@ Use the exact [Bun pin](../CONTRIBUTING.md), PostgreSQL 17+ and Redis. From the 
 
 For Compose, set `KZ_MASTER_KEY`, `KZ_POSTGRES_PASSWORD`, `KZ_SERVER_DATABASE_PASSWORD`, and `KZ_MIGRATION_DATABASE_PASSWORD`. Use independent random 32-byte values encoded as 64 hexadecimal characters for each database password; Compose inserts them into connection URLs.
 
+If PostgreSQL initialisation was interrupted, keep the volume and rerun role setup with the intended Compose passwords. Stop the application first, take a backup and run the following from the Compose directory. Use the same Compose project, files and image settings as the deployment. For a source build, add `-f compose.build.yml` after `-f compose.yml` in the function below to keep using the local image.
+
+```sh
+compose() { docker compose -f compose.yml "$@"; }
+compose stop server migrate
+compose up -d postgres
+compose exec -T postgres sh -ec '
+  for attempt in $(seq 1 60); do
+    if pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d postgres; then exit 0; fi
+    sleep 1
+  done
+  exit 1
+'
+```
+
+Wait for the readiness command to succeed. The Compose health check depends on the roles being repaired. If initialisation stopped before the application database was ever created, create it with `compose exec -T postgres createdb -U keyzori keyzori`. If an existing database has gone missing, restore it from backup before proceeding.
+
+```sh
+compose exec -T postgres sh /docker-entrypoint-initdb.d/01-roles.sh
+compose up -d
+```
+
+Role setup updates the two Compose login roles, schema ownership and default privileges in one transaction. It preserves existing rows and relation grants.
+
 For a released V3 image, set `KZ_IMAGE` to its registry digest or `KZ_VERSION` to its published tag:
 
 ```sh
@@ -23,6 +47,8 @@ docker compose -f compose.yml -f compose.build.yml up --no-build -d
 
 The `migrate` job applies SQL using `keyzori_migrator` before the `server` starts as `keyzori_server`. The runtime role cannot change schema or migration history, or update/delete audit and accepted-usage history. PostgreSQL uses a named persistent volume. Only `127.0.0.1:6284` is published; database and Redis ports stay inside the Compose network. The source container runs as UID 65532 with a read-only root filesystem.
 
+Before applying the ordered history index migration, schedule downtime and stop every old Keyzori server replica and background worker that uses the database. The index changes can block reads and writes until the migration commits. With Compose, stop the old `server` service before bringing up the new stack. For a source deployment, run the migration command after stopping the old processes, then start the updated server after it succeeds.
+
 For an externally managed database, provision separate migrator/runtime roles using [the role setup](../deploy/postgres/01-roles.sh) as the privilege contract. For production source execution, supply the environments separately through your process supervisor or secret store:
 
 ```sh
@@ -36,7 +62,7 @@ bun --no-env-file src/main.ts serve
 
 The migration command needs only database configuration. `KZ_MIGRATION_DATABASE_URL` selects its credential; for `migrate` only, `KZ_DATABASE_URL` is a fallback. `prepare-restore` requires the explicit migrator URL and checks authority before writing. Serving verifies history, effective runtime privileges and the publication checkpoint. It refuses incompatible state without migrating, resetting or repairing it. `bun run dev` runs source with automatic restarts.
 
-`keyzori_server` is the canonical runtime privilege role. An external deployment can make it a `NOLOGIN` grantee and let its separately named runtime login inherit those privileges. The login used for serving must not own the schema or be able to assume a role that can rewrite the audit, usage ledger or migration journal. Restore database ownership and grants along with the data.
+`keyzori_server` is the canonical runtime privilege role. An external deployment can make it a `NOLOGIN` grantee and let its separately named runtime login inherit those privileges. Give the runtime role read access to the settings table. Keep ownership of the database and the public and drizzle schemas with separate roles. Serving checks the runtime login's effective and assumable authority, including whether it can rewrite the audit, usage ledger or migration journal. Keyzori configures its connections to resolve application tables in public. Restore database ownership and grants along with the data.
 
 ## Environment
 
@@ -47,7 +73,7 @@ The migration command needs only database configuration. `KZ_MIGRATION_DATABASE_
 | `KZ_MIGRATION_DATABASE_URL`          | Separate migration connection URL; required for the role-separated deployment.                                                                                                                        |
 | `KZ_REDIS_URL`                       | Required `redis:` or `rediss:` URL.                                                                                                                                                                   |
 | `KZ_API_HOST`, `KZ_API_PORT`         | IP listener, default `0.0.0.0:6284`; example source environment binds loopback.                                                                                                                       |
-| `KZ_DATABASE_POOL_SIZE`              | Per-process pool size, default 10, range 1–1000.                                                                                                                                                      |
+| `KZ_DATABASE_POOL_SIZE`              | Total PostgreSQL connections per server process, default 10, range 1–1000. Above 1, activity publication reserves one connection. At 1 it shares the main pool.                                       |
 | `KZ_LOG_LEVEL`                       | `debug`, `info`, `warn` or `error`; default `info`.                                                                                                                                                   |
 | `KZ_TRUSTED_PROXIES`                 | Comma-separated trusted IPs/CIDRs; default none.                                                                                                                                                      |
 | `KZ_CLIENT_IP_HEADERS`               | Ordered trusted headers: `cf-connecting-ip`, `x-real-ip`, `x-forwarded-for`; default none.                                                                                                            |
@@ -55,12 +81,12 @@ The migration command needs only database configuration. `KZ_MIGRATION_DATABASE_
 | `KZ_WEBHOOK_ALLOWED_ORIGINS`         | Optional comma-separated exact origins, without paths/trailing slashes. Intersects the destination policy; HTTP entries also need an explicit private-destination rule.                               |
 | `KZ_WEBHOOK_PRIVATE_DESTINATIONS`    | Optional JSON array of at most 32 `{origin,cidrs}` rules, each with 1–32 CIDRs. An exception requires both the exact origin and the actual connected address to match. Empty keeps public HTTPS only. |
 | `KZ_STREAM_ORIGINS`                  | Comma-separated exact HTTP/HTTPS browser origins. Empty denies Origin-bearing clients; server clients may omit Origin.                                                                                |
-| `KZ_MAX_IN_FLIGHT`                   | Per-process request admission cap, default 128, range 1–4096.                                                                                                                                         |
+| `KZ_MAX_IN_FLIGHT`                   | Per-process admission cap for requests other than liveness probes, default 128, range 1–4096.                                                                                                         |
 | `KZ_PEER_REQUESTS_PER_MINUTE`        | Pre-authentication peer rate cap, default 600, range 1–100000.                                                                                                                                        |
 | `KZ_MAX_STREAMS`                     | Per-process WebSocket cap, default 100, range 1–10000; shared principal/IP caps also apply.                                                                                                           |
 | `KZ_MAINTENANCE_RESET_ROWS`          | Licences claimed per reset pass, default 100, range 1–10000. All due counters on a claimed licence are reset together.                                                                                |
 | `KZ_MAINTENANCE_RESET_TIME_MS`       | Reset pass time budget, default 5000 ms, range 1–60000.                                                                                                                                               |
-| `KZ_MAINTENANCE_CLEANUP_ROWS`        | Shared row budget across expired receipts, terminal webhook history (including attempts) and optional event pruning per pass. Default 1000, range 1–10000.                                            |
+| `KZ_MAINTENANCE_CLEANUP_ROWS`        | Shared row budget for expired receipts and terminal webhook history (including attempts) per maintenance pass. Default 1000, range 1–10000.                                                           |
 | `KZ_MAINTENANCE_CLEANUP_TIME_MS`     | Cleanup pass time budget, default 5000 ms, range 1–60000.                                                                                                                                             |
 | `KZ_MAINTENANCE_OBSERVATION_TIME_MS` | Backlog observation budget, default 1000 ms, range 1–60000.                                                                                                                                           |
 | `KZ_MAINTENANCE_RETRY_BASE_MS`       | Failed-record retry base, default 60000 ms, range 1–86400000.                                                                                                                                         |
@@ -88,9 +114,13 @@ Every JSON response has the typed contract in [Response.ts](core/http/Response.t
 
 Errors set `ok:false`, `data:null`, and `error:{code,message,retryable}`. Invalid input may add safe `details:[{path,message}]`; a repeated secret issuance may add `resourceIds`. HTTP status remains meaningful: 400 input, 401 authentication, 403 permission, 404 absent resource, 409 conflict, 410 expired event cursor, 413 body size, 415 content type, 429 rate limit, and 503 dependency/admission failure. A 401 includes `WWW-Authenticate: Bearer`; rate limits include `Retry-After` when available. Do not retry permanent errors merely because an integration normally retries.
 
-Lists always return an array in `data` with `meta.page:{limit,nextCursor,hasMore}`. Default resource pages contain 50 entries, configurable up to 100. Use the returned cursor with unchanged filters, sorting and direction; pages are not snapshots. Resource cursors are bounded to 1024 characters. Read a single resource at `/licenses/:id`, `/groups/:id`, `/users/:id`, `/api-keys/:id`, `/webhooks/:id` or `/webhooks/deliveries/:id`; those collection routes reject `?id=`. Licence lists are summaries; single-licence reads return the full authorised view. Audit ID filters still return arrays. Exact top-level scalar metadata filters use `metadata.<name>` or `metadataNumber.<name>` on metadata-enabled resources.
+Lists always return an array in `data` with `meta.page:{limit,nextCursor,hasMore}`. Default resource pages contain 50 entries, configurable up to 100. Use the returned cursor with unchanged filters, sorting and direction; pages are not snapshots. Resource cursors are bounded to 1024 characters. Read a single resource at `/licenses/:id`, `/groups/:id`, `/users/:id`, `/api-keys/:id`, `/webhooks/:id` or `/webhooks/deliveries/:id`; those collection routes reject `?id=`. Licence lists are summaries; single-licence reads return the full authorised view. Audit history uses the configured default page limit and a 4 MiB page budget. It can return one larger record intact. Follow the cursor even when a page contains fewer rows than requested. Audit ID filters still return arrays. Exact top-level scalar metadata filters use `metadata.<name>` or `metadataNumber.<name>` on metadata-enabled resources.
 
 `/metrics` is a master-only Prometheus response. WebSocket frames use the protocol below, rather than the HTTP envelope. `/live` reports process liveness without probing dependencies. `/health` returns 200 when ready or 503 with a successful diagnostic envelope when dependencies are unhealthy; admission failure can instead return the normal error envelope. It includes `checkedAt` and `ageMs` for its shared probe, cached for up to roughly one second.
+
+Liveness probes can overlap and remain subject to shutdown and request size limits. Validation, validation preflight, licence consumption and unmatched requests share a runtime budget. Its ceiling is the smallest of `KZ_MAX_IN_FLIGHT`, the Redis pending-command limit (256), and 16 requests per foreground PostgreSQL connection. The server reserves one slot per 16 places in that budget, rounded up and capped at eight, while leaving at least one runtime slot. The default configuration admits 120 concurrent runtime requests. Other declared routes can use the remaining capacity up to `KZ_MAX_IN_FLIGHT`. Peer and principal rate limits still apply.
+
+Each API process has its own admission and PostgreSQL connection budget. When sizing replicas, count the sum of their pools against PostgreSQL's connection limit. Compare successful requests per second, successful p95 latency and publication lag as traffic rises.
 
 `GET /health/diagnostics` is master-only and supplies redacted dependency causes. Use `/metrics` for publication lag, webhook backlog and stream pressure; check the observation timestamp before interpreting a zero backlog. Both operator endpoints require normal admission. A failed scrape during dependency loss does not mean the queue is empty.
 
@@ -119,7 +149,7 @@ Group/user writes disclose full administrative records only with the correspondi
 
 Event access also needs the corresponding resource-read permission: for example, `usage:read` for usage events, and `licenses:read` for licence/validation events. Global events and audit records are excluded from selected-group principals. API-key, settings and webhook lifecycle events are master-only; reading one's own webhook does not grant another owner's activity. Combined transfer history requires access to both historical groups, or all-group authority when ungrouped data is involved. Webhook ownership and current action/group authority are checked at administration, enqueue, claim and immediately before send. Transactions recheck current grants; an already-authorised transaction or network send cannot be recalled after revocation.
 
-`licenses:read` explicitly authorises the composite administrative licence detail, including counter state and registered hardware/IP identifiers; it does not require separate `usage:read`, `devices:read` or `ips:read` grants. Historical usage lookup and usage events use `usage:read`. Registration permissions authorise their specific writes. Editing counter definitions through `PATCH /licenses` additionally requires `usage:adjust` as well as `licenses:update` and the applicable group authority.
+`licenses:read` explicitly authorises the composite administrative licence detail, including counter state and registered hardware/IP identifiers; it does not require separate `usage:read`, `devices:read` or `ips:read` grants. Historical usage lookup and usage events use `usage:read`. Registration permissions authorise their specific writes. Each bulk edit accepts up to 256 licence and meter pairs, counting both upserts and removals. Editing counter definitions through `PATCH /licenses` additionally requires `usage:adjust` as well as `licenses:update` and the applicable group authority.
 
 ## Groups, users and key state
 
@@ -157,7 +187,7 @@ To organise the key, create and enable `/groups`, then supply its `groupId` when
 
 Use the expected group when a credential should serve one purpose. Optional `userId` checks the linked user; optional `hardwareId` identifies a previously registered device. Expiry is exclusive: a key is expired when database time is greater than or equal to `expiresAt`.
 
-**Possession of the key grants access to all validation data.** The view includes IDs, enabled/disabled state and reason, expiry, associated group/user names and metadata, licence metadata, key format, creator/updater IDs and timestamps, all named counters and limits/reset schedules, device/IP caps, allowed IP rules, raw registered hardware IDs and registered IPs. It excludes administrative notes on the licence and nested group/user records, plaintext credentials, credential hashes, master/API secrets and webhook secrets. Metadata remains bearer-visible; notes belong to authorised administrative views.
+**Possession of the key grants access to all validation data.** The view includes IDs, enabled/disabled state and reason, expiry, associated group/user names and metadata, licence metadata, key format, creator/updater IDs and timestamps, all named counters and limits/reset schedules, and device/IP caps. Registered hardware IDs, registered IP addresses and allowed IP rules require an authorised administrative licence read. It excludes administrative notes on the licence and nested group/user records, plaintext credentials, credential hashes, master/API secrets and webhook secrets. Metadata remains bearer-visible; notes belong to authorised administrative views.
 
 An exhausted counter does not change `valid`. Your integration decides how to use returned usage data. Keyzori cannot stop an integration from ignoring a decision, sharing a key or storing it insecurely; protect the credential at the integration boundary.
 
@@ -197,6 +227,8 @@ Example monthly counter:
 ```
 
 Every increment must be positive. All named increments either commit together or fail together; concurrent requests cannot spend the same remaining capacity. Consumption checks current key eligibility, consumption-start instants and registrations, then atomically records counter changes, audit evidence, an integration event and an accepted-usage receipt. `data` includes the operation ID, timestamp, `replayed`, and per-counter before/after/limit values, stable `counterId`, `definitionRevision`, `resetGeneration`, `periodId` and period bounds. A rejection rolls back due-reset writes and every requested counter together.
+
+Charges for the same licence are serialised across API processes. Public validation reads eligibility and all meters from one committed snapshot. A validation that overlaps a charge can see the preceding balance. A validation started after the charge succeeds sees that increment and any later committed changes.
 
 Reuse the same idempotency key and identical body when retrying. Consumption deduplicates permanently by `(licenseId, API-principal ID, idempotency key)` while its accepted-usage ledger is retained. Counter resets and credential rotation do not erase that identity. Changed input conflicts. Current authentication, permissions and key eligibility are still checked on replay, so an earlier acceptance does not grant future authority. Use a different identity for a genuinely new operation. `GET /usage/operations/:id` retrieves accepted historical evidence using `usage:read` and current authority over its retained group context, including after the licence is deleted. If a response was lost, `GET /usage/operations?licenseId=<id>` with the original `Idempotency-Key` looks up the caller's original accepted operation without attempting consumption again.
 
@@ -240,7 +272,7 @@ See the [backend stream example](examples/stream-events.ts).
 
 `GET /audits` requires `audits:read` and applies current group restrictions. Records contain actor, action, target, request ID, reason, timestamp and meaningful changed fields. Audit history is separate from integration events and JSON operational logs. Failed-validation evidence is rate-gated rather than a promise to retain every rejected request. Secret values and hashes are excluded from audit changes.
 
-Audit records and accepted-usage operations are retained indefinitely, including after associated entities are deleted; their stable identity and historical authority context survive deletion. The runtime role cannot update or delete that evidence. Webhook lifecycle audit views show the destination origin rather than its callback path or query. The operational endpoint configuration still contains the full URL. Event retention is indefinite unless `KZ_EVENT_RETENTION_DAYS` is configured; maintenance prunes only a contiguous published prefix already passed by every enabled webhook. Webhook history defaults to 30 days **from the terminal transition** through `webhookHistoryDays`; null disables that pruning. Pending deliveries are not pruned. Administrative receipts expire independently and never replace accepted-operation deduplication.
+Audit records and accepted-usage operations are retained indefinitely, including after associated entities are deleted; their stable identity and historical authority context survive deletion. The runtime role cannot update or delete that evidence. Webhook lifecycle audit views show the destination origin rather than its callback path or query. The operational endpoint configuration still contains the full URL. Event retention is indefinite unless `KZ_EVENT_RETENTION_DAYS` is configured; a separate bounded worker prunes only a contiguous published prefix already passed by every enabled webhook. Webhook history defaults to 30 days **from the terminal transition** through `webhookHistoryDays`; null disables that pruning. Pending deliveries are not pruned. Administrative receipts expire independently and never replace accepted-operation deduplication.
 
 ## Webhooks
 
@@ -260,7 +292,7 @@ Receivers should return 2xx after durable acceptance. Transport failures, 408, 4
 
 Delivery is at least once: a timeout or crash can occur after the receiver processed the body. Delivery IDs stay stable across retries; timestamps/signatures can change. Event IDs permit deduplication across subscriptions. Do not assume exactly-once delivery or globally ordered webhook arrivals.
 
-Ownership and permissions are rechecked before delivery; revocation cancels/disables work when observed but cannot recall an in-flight send. Changing URL/event/group filters disables the endpoint and cancels queued work; review and explicitly enable again. Enabling starts from the current publication position rather than replaying disabled-time history.
+Ownership and permissions are rechecked before delivery; revocation cancels/disables work when observed but cannot recall an in-flight send. Callers without the webhook read grant receive only endpoint IDs when updating, enabling or disabling webhooks. Changing URL/event/group filters disables the endpoint and cancels queued work; review and explicitly enable again. Enabling starts from the current publication position rather than replaying disabled-time history.
 
 For signing-key cutover, call `POST /webhooks/rotate-secret` and install the returned secret and signing-key ID at the receiver. Activate it with `POST /webhooks/activate-secret`, supplying `{id,signingKeyId}` and a distinct `Idempotency-Key`. The active key stays in use while a replacement is staged. If the staging response is lost, stage a new secret instead of activating a key the receiver does not have. Activation checks the expected ID. Deliveries already queued retain their signing snapshots; keep previous receiver verification keys until those deliveries expire. Both operations require `webhooks:rotate-secret` and current endpoint authority.
 

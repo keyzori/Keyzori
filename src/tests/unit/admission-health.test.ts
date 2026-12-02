@@ -7,7 +7,11 @@ import { KeyGenerator } from "../../core/security/KeyGenerator";
 import { SecretHasher } from "../../core/security/SecretHasher";
 import { settingsDefaults } from "../../plugins/settings/defaults";
 
-function fixture(maxInFlight = 128, peerRequestsPerMinute = 600) {
+function fixture(
+	maxInFlight = 128,
+	peerRequestsPerMinute = 600,
+	poolSize = 10,
+) {
 	const services = new ServerServices(
 		new Config({
 			KZ_DATABASE_URL: "postgresql://fixture:fixture@127.0.0.1:1/keyzori",
@@ -15,8 +19,11 @@ function fixture(maxInFlight = 128, peerRequestsPerMinute = 600) {
 			KZ_MASTER_KEY: new KeyGenerator().master(),
 			KZ_LOG_LEVEL: "error",
 			KZ_MAX_IN_FLIGHT: String(maxInFlight),
+			KZ_DATABASE_POOL_SIZE: String(poolSize),
 			KZ_PEER_REQUESTS_PER_MINUTE: String(peerRequestsPerMinute),
 		}),
+		undefined,
+		{ isolatePublication: true },
 	);
 	const database = spyOn(services.database, "transaction").mockImplementation(
 		async () => {
@@ -51,6 +58,7 @@ function fixture(maxInFlight = 128, peerRequestsPerMinute = 600) {
 			services.activity.stop();
 			services.redis.close();
 			await services.database.close();
+			await services.publicationDatabase?.close();
 			for (const mock of [database, redis, authenticate, settings, ip])
 				mock.mockRestore();
 		},
@@ -82,6 +90,8 @@ test("in-flight admission rejects before JSON parsing, authentication or databas
 		},
 	);
 	context.app.listen({ hostname: "127.0.0.1", port: 0 });
+	const live = new URL("/live/", context.app.server?.url);
+	const idleHead = await fetch(live, { method: "HEAD" });
 	const first = fetch(new URL("/health", context.app.server?.url));
 	try {
 		await entered.promise;
@@ -96,14 +106,43 @@ test("in-flight admission rejects before JSON parsing, authentication or databas
 			},
 		);
 		expect(rejected.status).toBe(503);
-		expect(await rejected.json()).toMatchObject({
+		const requestId = rejected.headers.get("x-request-id");
+		expect(requestId).toBeTruthy();
+		expect(rejected.headers.get("cache-control")).toBe("no-store");
+		expect(rejected.headers.get("referrer-policy")).toBe("no-referrer");
+		expect(rejected.headers.get("x-content-type-options")).toBe("nosniff");
+		expect(await rejected.json()).toEqual({
 			ok: false,
-			error: { code: "SERVICE_UNAVAILABLE" },
+			data: null,
+			error: {
+				code: "SERVICE_UNAVAILABLE",
+				message: "Required service is unavailable",
+				retryable: true,
+			},
+			meta: { requestId },
 		});
+		const measured = context.services.metrics.text();
+		expect(measured).toContain(
+			'keyzori_admission_rejections_total{reason="capacity"} 1\n',
+		);
+		expect(measured).toContain(
+			'keyzori_http_requests_total{method="POST",route="/licenses",status="503"} 1\n',
+		);
 		expect(context.redis).toHaveBeenCalledTimes(1);
 		expect(context.authenticate).not.toHaveBeenCalled();
 		expect(context.settings).not.toHaveBeenCalled();
 		expect(context.database).not.toHaveBeenCalled();
+		const heldLive = new Request(live.href);
+		await context.services.requests.admit(heldLive, "127.0.0.1");
+		try {
+			expect((await fetch(live)).status).toBe(200);
+			expect((await fetch(live, { method: "HEAD" })).status).toBe(
+				idleHead.status,
+			);
+		} finally {
+			context.services.tracker.finish(heldLive, "/live", 200);
+		}
+		expect(context.redis).toHaveBeenCalledTimes(1);
 		await until(() => context.services.tracker.active === 1);
 		release.resolve();
 		expect((await first).status).toBe(200);
@@ -111,6 +150,8 @@ test("in-flight admission rejects before JSON parsing, authentication or databas
 		const next = await fetch(new URL("/live", context.app.server?.url));
 		expect(next.status).toBe(200);
 		await until(() => context.services.tracker.active === 0);
+		context.services.tracker.draining = true;
+		expect((await fetch(live)).status).toBe(503);
 	} finally {
 		release.resolve();
 		await first.catch(() => undefined);
@@ -118,6 +159,113 @@ test("in-flight admission rejects before JSON parsing, authentication or databas
 		await context.close();
 	}
 });
+
+test.each([
+	["POST", "/validate/"],
+	["OPTIONS", "/validate/"],
+	["POST", "/licenses/consume/"],
+] as const)(
+	"%s %s leaves capacity for an authenticated group read",
+	async (method, path) => {
+		const context = fixture(2);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		context.redis.mockImplementationOnce(async () => {
+			entered.resolve();
+			await release.promise;
+			return [1, 60000];
+		});
+		context.authenticate.mockResolvedValue({
+			kind: "root",
+			id: "root",
+			name: "Root",
+			scopes: [],
+		});
+		const read = spyOn(context.services.groups, "read").mockResolvedValue({
+			data: [],
+			pageLimit: 1,
+			nextCursor: null,
+		});
+		context.app.listen({ hostname: "127.0.0.1", port: 0 });
+		const requests = (route: string, init?: RequestInit) =>
+			fetch(new URL(route, context.app.server?.url), {
+				signal: AbortSignal.timeout(1000),
+				...init,
+			});
+		const hotRequest = {
+			method,
+			...(method === "POST"
+				? { headers: { "Content-Type": "application/json" }, body: "{}" }
+				: {}),
+		};
+		const held = requests(path, hotRequest);
+		try {
+			await entered.promise;
+			const rejected = await requests(path, hotRequest);
+			const groups = await requests("/groups?limit=1", {
+				headers: { authorization: "Bearer fixture" },
+			});
+			expect(rejected.status).toBe(503);
+			expect(groups.status).toBe(200);
+			expect(await groups.json()).toMatchObject({ ok: true, data: [] });
+		} finally {
+			release.resolve();
+			await held.catch(() => undefined);
+			await context.close();
+			read.mockRestore();
+		}
+	},
+);
+
+test.each([
+	{ maxInFlight: 17, poolSize: 2, runtimeLimit: 15 },
+	{ maxInFlight: 512, poolSize: 10, runtimeLimit: 136 },
+	{ maxInFlight: 512, poolSize: 20, runtimeLimit: 248 },
+	{ maxInFlight: 128, poolSize: 10, runtimeLimit: 120 },
+])(
+	"runtime admits $runtimeLimit requests with a $maxInFlight HTTP cap and $poolSize database connections",
+	async ({ maxInFlight, poolSize, runtimeLimit }) => {
+		const context = fixture(maxInFlight, 600, poolSize);
+		context.app.listen({ hostname: "127.0.0.1", port: 0 });
+		const release = Promise.withResolvers<void>();
+		let entered = 0;
+		let holdControls = false;
+		context.redis.mockImplementation(async () => {
+			if (++entered <= runtimeLimit || holdControls) await release.promise;
+			return [1, 60000];
+		});
+		const request = (path: string, method = "GET") =>
+			fetch(new URL(path, context.app.server!.url), { method });
+		const pending = Array.from({ length: runtimeLimit }, () =>
+			request("/validate", "OPTIONS"),
+		);
+		const controls: Promise<Response>[] = [];
+		try {
+			await until(() => entered === runtimeLimit);
+			const overflow = await request("/licenses/consume", "POST");
+			expect(overflow.status).toBe(503);
+			expect(entered).toBe(runtimeLimit);
+			holdControls = true;
+			controls.push(request("/groups"), request("/groups"));
+			await until(() => entered === runtimeLimit + controls.length);
+			holdControls = false;
+			if (runtimeLimit + controls.length === maxInFlight)
+				expect((await request("/groups")).status).toBe(503);
+			expect((await request("/live")).status).toBe(200);
+			release.resolve();
+			await Promise.all(pending);
+			expect(
+				(await Promise.all(controls)).map((response) => response.status),
+			).toEqual([401, 401]);
+			expect(context.services.tracker.active).toBe(0);
+			expect((await request("/licenses/consume", "POST")).status).toBe(401);
+		} finally {
+			release.resolve();
+			await Promise.allSettled([...pending, ...controls]);
+			await context.close();
+		}
+	},
+);
 
 test("unauthenticated failures exhaust peer admission before another parse or credential check", async () => {
 	const context = fixture(128, 2);

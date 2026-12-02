@@ -25,8 +25,13 @@ export class ClientIpResolver {
 
 	async resolve(peer: string | null, headers: Headers, deadlineAt?: number) {
 		if (!peer || !this.isHost(peer)) throw new HttpError("SERVICE_UNAVAILABLE");
-		if (this.trustedProxies.length === 0)
+		if (this.trustedProxies.length === 0) {
+			if (deadlineAt !== undefined && Date.now() >= deadlineAt)
+				throw new HttpError("SERVICE_UNAVAILABLE");
+			// A validated dotted IPv4 address already matches PostgreSQL host(inet).
+			if (isIP(peer) === 4) return peer;
 			return this.normalize(peer, deadlineAt);
+		}
 		const candidates = this.clientIpHeaders.map((header) =>
 			this.header(header, headers.get(header)),
 		);

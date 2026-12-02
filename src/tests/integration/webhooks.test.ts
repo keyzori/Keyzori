@@ -596,7 +596,7 @@ test("settlement rechecks lease expiry after waiting for an unchanged locked row
 	const { worker, claim } = await queuedClaim();
 	await context.database.orm
 		.update(deliveries)
-		.set({ leaseUntil: new Date(Date.now() + 1000) })
+		.set({ leaseUntil: sql`clock_timestamp() + interval '3 seconds'` })
 		.where(eq(deliveries.id, claim.id));
 	const locked = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -612,22 +612,13 @@ test("settlement rechecks lease expiry after waiting for an unchanged locked row
 	await locked.promise;
 	const settling = probe(worker).settle(claim, { status: 204, error: null });
 	try {
-		const deadline = Date.now() + 700;
-		let waiting = false;
-		while (Date.now() < deadline) {
-			const [row] = await context.database.orm
-				.select({
-					waiting: sql<boolean>`exists(select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like '%webhook_deliveries%')`,
-				})
-				.from(sql`(values(1)) as fixture`);
-			if (row?.waiting) {
-				waiting = true;
-				break;
-			}
-			await Bun.sleep(5);
-		}
-		expect(waiting).toBe(true);
-		await Bun.sleep(1050);
+		await context.fixture.waitForBlockedQuery(
+			"%webhook_deliveries%for update%",
+		);
+		const [observed] = await context.database
+			.client`select lease_until > clock_timestamp() as unexpired,
+			pg_sleep_until(lease_until + interval '5 milliseconds') from webhook_deliveries where id = ${claim.id}`;
+		expect(observed?.unexpired).toBe(true);
 		release.resolve();
 		await Promise.all([holder, settling]);
 		const [current] = await context.database.orm.select().from(deliveries);
@@ -640,7 +631,7 @@ test("settlement rechecks lease expiry after waiting for an unchanged locked row
 		release.resolve();
 		await Promise.all([holder, settling]);
 	}
-});
+}, 10000);
 
 test("send/settle crash recovery permits duplicates with stable delivery and event IDs", async () => {
 	const hook = await endpoint();
@@ -731,6 +722,31 @@ test("a send-marker persistence failure rolls back the budget and never reaches 
 	}
 });
 
+test("a definitive receiver acknowledgement survives dispatcher shutdown", async () => {
+	const { claim } = await queuedClaim();
+	const worker = dispatcher();
+	const sent = spyOn(WebhookTransport.prototype, "send").mockImplementation(
+		async () => {
+			worker.stop();
+			return { status: 204, retryAfter: null };
+		},
+	);
+	try {
+		await probe(worker).send(claim);
+		const [stored] = await context.database.orm
+			.select()
+			.from(deliveries)
+			.where(eq(deliveries.id, claim.id));
+		expect(stored).toMatchObject({
+			state: "succeeded",
+			status: 204,
+			error: null,
+		});
+	} finally {
+		sent.mockRestore();
+	}
+});
+
 test("late network completion is fenced after lease reclamation", async () => {
 	const { worker, claim } = await queuedClaim();
 	const entered = Promise.withResolvers<void>();
@@ -784,8 +800,10 @@ test("bad secrets and slow endpoints do not block healthy endpoint progress", as
 		.set({ secretCiphertext: "broken" })
 		.where(eq(webhooks.id, corrupt.data.id));
 	await event();
+	await event();
 	const release = Promise.withResolvers<void>();
 	const healthySent = Promise.withResolvers<void>();
+	let healthyCount = 0;
 	const slowEntered = Promise.withResolvers<void>();
 	const sent = spyOn(WebhookTransport.prototype, "send").mockImplementation(
 		async (_url, _body, headers) => {
@@ -797,11 +815,12 @@ test("bad secrets and slow endpoints do not block healthy endpoint progress", as
 				slowEntered.resolve();
 				await release.promise;
 			}
-			if (row?.webhookId === healthy.data.id) healthySent.resolve();
+			if (row?.webhookId === healthy.data.id && ++healthyCount === 2)
+				healthySent.resolve();
 			return { status: 204, retryAfter: null };
 		},
 	);
-	const running = dispatcher().runOnce();
+	const running = dispatcher().runOnce(3);
 	const outcome = running.then(
 		() => undefined,
 		(error: unknown) => error,
@@ -813,7 +832,7 @@ test("bad secrets and slow endpoints do not block healthy endpoint progress", as
 				throw new Error("Healthy endpoint stalled behind another endpoint");
 			}),
 		]);
-		expect(sent).toHaveBeenCalledTimes(2);
+		expect(sent).toHaveBeenCalledTimes(3);
 		release.resolve();
 		expect(await outcome).toBeUndefined();
 		const [paused] = await context.database.orm
@@ -829,8 +848,7 @@ test("bad secrets and slow endpoints do not block healthy endpoint progress", as
 			.select()
 			.from(deliveries)
 			.where(eq(deliveries.state, "succeeded"));
-		expect(successful).toHaveLength(2);
-		await event();
+		expect(successful).toHaveLength(3);
 		await dispatcher().runOnce();
 		expect(sent).toHaveBeenCalledTimes(4);
 	} finally {
@@ -839,6 +857,59 @@ test("bad secrets and slow endpoints do not block healthy endpoint progress", as
 		sent.mockRestore();
 	}
 });
+
+test("later ticks deliver beyond the first pass budget while a receiver is stalled", async () => {
+	const slow = await endpoint();
+	const healthy = await endpoint();
+	for (let i = 0; i < 12; i++) await event();
+	const worker = dispatcher();
+	const release = Promise.withResolvers<void>();
+	let stalled = 0;
+	const sent = spyOn(WebhookTransport.prototype, "send").mockImplementation(
+		async (_url, _body, headers) => {
+			const [row] = await context.database.orm
+				.select({ webhookId: deliveries.webhookId })
+				.from(deliveries)
+				.where(eq(deliveries.id, headers["X-Keyzori-Delivery-Id"] ?? ""));
+			if (row?.webhookId === slow.data.id) {
+				stalled++;
+				await release.promise;
+			}
+			return { status: 204, retryAfter: null };
+		},
+	);
+	const first = worker.runOnce();
+	try {
+		const succeeded = () =>
+			context.database.orm
+				.select({ id: deliveries.id })
+				.from(deliveries)
+				.where(
+					and(
+						eq(deliveries.webhookId, healthy.data.id),
+						eq(deliveries.state, "succeeded"),
+					),
+				);
+		const deadline = Date.now() + 5000;
+		while ((await succeeded()).length < 9 && Date.now() < deadline)
+			await Bun.sleep(10);
+		expect(await succeeded()).toHaveLength(9);
+		expect(stalled).toBe(1);
+		await Promise.race([
+			worker.runOnce(),
+			Bun.sleep(3000).then(() => {
+				throw new Error("The next tick waited for the stalled receiver");
+			}),
+		]);
+		expect(await succeeded()).toHaveLength(12);
+		expect(stalled).toBe(1);
+	} finally {
+		worker.stop();
+		release.resolve();
+		await first;
+		sent.mockRestore();
+	}
+}, 10000);
 
 test("a full endpoint backlog stays bounded and does not consume its event cursor", async () => {
 	const { hook, claim } = await queuedClaim();
@@ -1266,8 +1337,11 @@ test("rebinding after API key rotation fences the previous generation in either 
 			{ ids: [owned.hook.data.id], changes: { events: ["*"] } },
 			context.operation(),
 		);
-		expect(wildcard.data[0]?.events).toContain("license.created");
-		expect(wildcard.data[0]?.events).not.toContain("webhook.created");
+		const updated = wildcard.data[0];
+		if (!updated || !("events" in updated))
+			throw new Error("Missing webhook events");
+		expect(updated.events).toContain("license.created");
+		expect(updated.events).not.toContain("webhook.created");
 	}
 });
 
@@ -1402,6 +1476,42 @@ async function ownedEndpoint() {
 	await service.enable({ ids: [hook.data.id] }, operation());
 	return { groupId, key, hook, operation };
 }
+
+test("webhook mutations return only IDs after a read grant is removed", async () => {
+	const owned = await ownedEndpoint();
+	const input = {
+		ids: [owned.hook.data.id],
+		changes: { url: "https://receiver.example/private-callback" },
+	};
+	const historical = owned.operation();
+	expect((await service.update(input, historical)).data[0]).toMatchObject({
+		url: input.changes.url,
+	});
+	await context.apiKeys.update(
+		{
+			ids: [owned.key.data.id],
+			changes: {
+				scopes: [
+					"webhooks:update",
+					"webhooks:disable",
+					"events:read",
+					"licenses:read",
+				],
+			},
+		},
+		context.operation(),
+	);
+	const minimal = { data: [{ id: owned.hook.data.id }] };
+	await expect(service.update(input, historical)).rejects.toMatchObject({
+		result: minimal,
+	});
+	expect(await service.update(input, owned.operation())).toEqual(minimal);
+	const disable = owned.operation();
+	expect(await service.disable({ ids: input.ids }, disable)).toEqual(minimal);
+	await expect(
+		service.disable({ ids: input.ids }, disable),
+	).rejects.toMatchObject({ result: minimal });
+});
 
 test("manual replay rechecks exact ownership, current groups, event permissions and owner activity", async () => {
 	const owned = await ownedEndpoint();

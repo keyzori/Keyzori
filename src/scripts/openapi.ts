@@ -132,7 +132,7 @@ const specification: ObjectValue = {
 		title: "Keyzori",
 		version,
 		description:
-			"Internal developer licence-key management. Licence-key-only validation exposes licence-domain data, linked group/user metadata and registered identities, excluding administrative notes at every level. Consumption requires a permissioned API key. API keys start with no permissions. Secrets are disclosed only once.",
+			"Keyzori validates licence credentials and tracks usage. Consumption requires the environment master or an API key with the relevant usage and group permissions. New API keys start without grants.",
 	},
 	paths: generated.paths,
 	webhooks: {
@@ -300,6 +300,14 @@ for (const [path, methods] of Object.entries(paths)) {
 					? object(object(object(existing).content)["application/json"]).schema
 					: undefined;
 			responses[status] = {
+				...(status === 429 && {
+					headers: {
+						"Retry-After": {
+							description: "Seconds to wait before retrying, when available.",
+							schema: { type: "integer", minimum: 1 },
+						},
+					},
+				}),
 				description:
 					status === 429
 						? "Rate limited; Retry-After identifies the retry delay"
@@ -344,7 +352,12 @@ for (const [path, methods] of Object.entries(paths)) {
 			contract.query === "deliveries"
 		) {
 			const fields: Record<string, unknown> = {
-				limit: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+				limit: {
+					type: "integer",
+					minimum: 1,
+					maximum: 100,
+					description: "Defaults to the server's configured defaultPageLimit.",
+				},
 				cursor: { type: "string", maxLength: 1024 },
 				sort: {
 					type: "string",
@@ -421,7 +434,12 @@ for (const [path, methods] of Object.entries(paths)) {
 				required: contract.idempotency === "required",
 				description:
 					"Reuse only for retries of the same logical operation and identical input. Conflicting reuse is rejected; issuance/rotation never replay plaintext secrets.",
-				schema: { type: "string", minLength: 1, maxLength: 256 },
+				schema: {
+					type: "string",
+					minLength: 1,
+					maxLength: 256,
+					pattern: "^[!-~]{1,256}$",
+				},
 			});
 		operation.responses = responses;
 		operation.parameters = parameters;

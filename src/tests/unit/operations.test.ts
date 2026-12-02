@@ -1,3 +1,5 @@
+import { Database } from "../../core/database/Database";
+import { HttpError } from "../../core/http/HttpError";
 import { expect, mock, spyOn, test } from "bun:test";
 import { HealthService } from "../../plugins/health/HealthService";
 import {
@@ -100,5 +102,39 @@ test("operational logs do not serialize arbitrary error messages or unapproved c
 		).toBe("SCHEMA_INCOMPATIBLE");
 	} finally {
 		logs.mockRestore();
+	}
+});
+
+test("database probe diagnostics keep a safe cause across 503 normalisation", async () => {
+	const database = new Database("postgres://localhost/unused");
+	const reserve = spyOn(database.client, "reserve").mockRejectedValue(
+		new Error("private driver details", { cause: { errno: "53300" } }),
+	);
+	try {
+		const health = new HealthService(
+			database,
+			{ ping: async () => true },
+			{ draining: false, active: 0 },
+			new Metrics(),
+			"fixture",
+			{ cacheMs: 0, timeoutMs: 100 },
+		);
+		health.setPhase("serving");
+		expect((await health.diagnostics()).checks.postgresql.cause).toBe(
+			"DATABASE_CAPACITY",
+		);
+		expect(JSON.stringify(await health.status())).not.toContain(
+			"DATABASE_CAPACITY",
+		);
+		await expect(database.ping()).rejects.toMatchObject({
+			status: 503,
+			code: "SERVICE_UNAVAILABLE",
+		});
+		expect(
+			await database.ping().catch((error: HttpError) => error.response()),
+		).toEqual(new HttpError("SERVICE_UNAVAILABLE").response());
+	} finally {
+		reserve.mockRestore();
+		await database.close();
 	}
 });

@@ -2,11 +2,20 @@ import type { Metrics } from "../observability/Metrics";
 import type { $TrackedRequest } from "../../types/http";
 import { operationFor } from "./operations";
 
+type AdmissionLane = "runtime" | "control";
+
 export class RequestTracker {
 	private readonly requests = new WeakMap<
 		Request,
-		{ context: $TrackedRequest; clock: number; finished: boolean }
+		{
+			context: $TrackedRequest;
+			clock: number;
+			finished: boolean;
+			lane?: AdmissionLane;
+			operation: ReturnType<typeof operationFor>;
+		}
 	>();
+	private readonly admitted = { runtime: 0, control: 0 };
 	draining = false;
 	active = 0;
 	constructor(private readonly metrics?: Metrics) {}
@@ -30,13 +39,9 @@ export class RequestTracker {
 			} finally {
 				// A disconnect is not the end of in-flight work. Settle only after
 				// the actual handler has returned, including on a rejected upgrade.
-				const route = operationFor(
-					request.method,
-					new URL(request.url).pathname,
-				);
 				this.finish(
 					request,
-					route?.path ?? "unmatched",
+					this.operation(request)?.path ?? "unmatched",
 					status !== 101 && request.signal.aborted ? 499 : status,
 				);
 			}
@@ -55,10 +60,34 @@ export class RequestTracker {
 			context: entry,
 			clock: performance.now(),
 			finished: false,
+			operation: operationFor(request.method, new URL(request.url).pathname),
 		});
 		this.active++;
 		this.metrics?.start();
 		return entry;
+	}
+	operation(request: Request) {
+		return this.requests.get(request)?.operation;
+	}
+	/** Count only requests that acquired a slot. Release them in the outer fetch. */
+	acquire(
+		request: Request,
+		lane: AdmissionLane,
+		maxInFlight: number,
+		runtimeLimit: number,
+	) {
+		const entry = this.requests.get(request);
+		if (!entry || entry.finished) return false;
+		if (entry.lane) return true;
+		const { runtime, control } = this.admitted;
+		if (
+			runtime + control >= maxInFlight ||
+			(lane === "runtime" && runtime >= runtimeLimit)
+		)
+			return false;
+		entry.lane = lane;
+		this.admitted[lane]++;
+		return true;
 	}
 	finish(request: Request, route: string, status: number) {
 		const entry = this.requests.get(request);
@@ -67,6 +96,7 @@ export class RequestTracker {
 		// Keep the identity weakly held without reacquiring its admission slot.
 		entry.finished = true;
 		this.active--;
+		if (entry.lane) this.admitted[entry.lane]--;
 		const method = [
 			"GET",
 			"HEAD",
