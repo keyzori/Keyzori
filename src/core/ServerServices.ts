@@ -95,6 +95,7 @@ export class ServerServices {
 			config.maxStreams,
 			{},
 			this.metrics,
+			this.settings,
 		);
 		this.meters = new MeterService(this.audit, events);
 		const deletion = new LicenseDeletion(this.audit, events);

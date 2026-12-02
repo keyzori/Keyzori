@@ -7,6 +7,9 @@ import { Logger } from "./observability/Logger";
 import { observeActivity } from "./observability/observeActivity";
 import type { Config } from "./config/Config";
 
+const activityBatchSize = 250;
+const activityBatchesPerTick = 4;
+
 type BackgroundPass = {
 	inFlight?: Promise<void>;
 	nextAttemptAt: number;
@@ -35,6 +38,10 @@ export class ServerLifecycle {
 	private cron?: Bun.CronJob;
 	private dispatchTimer?: ReturnType<typeof setInterval>;
 	private readonly publication: BackgroundPass = {
+		nextAttemptAt: 0,
+		failures: 0,
+	};
+	private readonly retention: BackgroundPass = {
 		nextAttemptAt: 0,
 		failures: 0,
 	};
@@ -154,27 +161,37 @@ export class ServerLifecycle {
 	}
 	private async maintain(maintenance: Pick<MaintenanceService, "runOnce">) {
 		if (this.services.tracker.draining) return;
-		const days = this.config.eventRetentionDays;
-		await maintenance.runOnce(
-			days === null
-				? undefined
-				: async (limit, deadlineAt) => {
-						if (this.services.tracker.draining || Date.now() >= deadlineAt)
-							return 0;
-						const { removed } = await this.services.activity.prune({
-							retentionMs: days * 86400000,
-							limit: Math.min(limit, 1000),
-							deadlineAt,
-						});
-						return removed;
-					},
-		);
+		await maintenance.runOnce(undefined, () => this.services.tracker.draining);
+	}
+	private async activityBatches(batch: (deadline: number) => Promise<number>) {
+		const deadline = Date.now() + 750;
+		for (let i = 0; i < activityBatchesPerTick; i++) {
+			if (this.services.tracker.draining || Date.now() >= deadline) return;
+			if ((await batch(deadline)) < activityBatchSize) return;
+			if (i + 1 < activityBatchesPerTick) await Bun.sleep(25);
+		}
 	}
 	private dispatch() {
 		if (this.services.tracker.draining) return;
 		this.background("publication", this.publication, () =>
-			this.services.activity.publish(),
+			this.activityBatches((deadline) =>
+				this.services.activity.publish(activityBatchSize, deadline),
+			),
 		);
+		const retentionDays = this.config.eventRetentionDays;
+		const retentionMs =
+			retentionDays === null ? undefined : retentionDays * 86400000;
+		if (retentionMs !== undefined)
+			this.background("retention", this.retention, () =>
+				this.activityBatches(async (deadlineAt) => {
+					const { removed } = await this.services.activity.prune({
+						retentionMs,
+						limit: activityBatchSize,
+						deadlineAt,
+					});
+					return removed;
+				}),
+			);
 		this.background("delivery", this.delivery, () =>
 			this.services.dispatcher.runOnce(),
 		);
@@ -186,6 +203,7 @@ export class ServerLifecycle {
 					this.services.activity,
 					this.services.metrics,
 					Date.now() + 1000,
+					retentionMs,
 				),
 			10000,
 		);
@@ -197,7 +215,12 @@ export class ServerLifecycle {
 		);
 	}
 	private background(
-		phase: "publication" | "delivery" | "observability" | "webhook_observation",
+		phase:
+			| "publication"
+			| "retention"
+			| "delivery"
+			| "observability"
+			| "webhook_observation",
 		state: BackgroundPass,
 		work: () => Promise<unknown>,
 		intervalMs = 0,
@@ -275,6 +298,7 @@ export class ServerLifecycle {
 			attempt("streams", () => service.activity.drain()),
 			attempt("delivery", () => service.dispatcher.drain()),
 			attempt("publication", () => this.publication.inFlight),
+			attempt("retention", () => this.retention.inFlight),
 			attempt("dispatch", () => this.delivery.inFlight),
 			attempt("observation", () => this.observations.inFlight),
 			attempt("webhook_observation", () => this.webhookObservations.inFlight),

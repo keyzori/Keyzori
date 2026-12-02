@@ -193,7 +193,7 @@ async function connection(
 				stage.cursor = batch.cursor;
 				stage.sequence = sequence;
 			}
-		} else
+		} else if (batch.events.length || batch.cursor !== previousCursor)
 			await work(signal, timeout, (s) =>
 				options.handle(batch.events, batch.cursor, s, previousCursor),
 			);

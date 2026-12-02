@@ -68,11 +68,12 @@ export class MaintenanceService {
 
 	async runOnce(
 		pruneEvents?: (limit: number, deadlineAt: number) => Promise<number>,
+		isDraining = () => false,
 	) {
 		const deadline = Date.now() + this.budgets.resetTimeMs;
 		for (
 			let pass = 0;
-			pass < this.budgets.resetRows && Date.now() < deadline;
+			pass < this.budgets.resetRows && Date.now() < deadline && !isDraining();
 			pass++
 		) {
 			let current: string | undefined;
@@ -141,8 +142,8 @@ export class MaintenanceService {
 				if (!current) break;
 			}
 		}
-		await this.cleanup(pruneEvents);
-		if (this.metrics) await this.observe();
+		if (!isDraining()) await this.cleanup(pruneEvents, isDraining);
+		if (this.metrics && !isDraining()) await this.observe();
 		return true;
 	}
 
@@ -195,6 +196,7 @@ export class MaintenanceService {
 
 	private async cleanup(
 		pruneEvents?: (limit: number, deadlineAt: number) => Promise<number>,
+		isDraining = () => false,
 	) {
 		const deadline = Date.now() + this.budgets.cleanupTimeMs;
 		const families: ("receipts" | "webhooks" | "events")[] = [
@@ -208,7 +210,7 @@ export class MaintenanceService {
 		let remaining = this.budgets.cleanupRows;
 		// Give every active family a share of the remaining time and rows. An
 		// empty/failed family yields its remaining budget to the others.
-		while (remaining > 0 && queue.length) {
+		while (remaining > 0 && queue.length && !isDraining()) {
 			const now = Date.now();
 			if (now >= deadline) break;
 			const limit = Math.min(100, Math.ceil(remaining / queue.length));

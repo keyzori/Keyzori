@@ -305,32 +305,23 @@ test("monitoring shares normal peer and principal admission even for the environ
 	}
 });
 
-test("event pruning receives the scheduler's row and deadline slice, and cannot start during drain", async () => {
+test("activity catch-up yields between full batches and stops admitting work during drain", async () => {
 	const server = fixture(500, 1500, { KZ_EVENT_RETENTION_DAYS: "7" });
-	const prune = spyOn(server.services.activity, "prune").mockResolvedValue({
-		removed: 2,
-		retainedAfter: "2",
-	});
-	const deadline = Date.now() + 5000;
+	const deadlines: number[] = [];
 	try {
-		await server["maintain"]({
-			runOnce: async (step) => {
-				if (!step)
-					throw new Error("Event retention did not join scheduled cleanup");
-				expect(await step(3, deadline)).toBe(2);
-				expect(await step(1005, deadline)).toBe(2);
-				expect(await step(8, Date.now() - 1)).toBe(0);
-				server.services.tracker.draining = true;
-				expect(await step(8, deadline)).toBe(0);
-				return true;
-			},
+		await server["activityBatches"](async (deadline) => {
+			deadlines.push(deadline);
+			return 250;
 		});
-		expect(prune.mock.calls).toEqual([
-			[{ limit: 3, deadlineAt: deadline, retentionMs: 7 * 86400000 }],
-			[{ limit: 1000, deadlineAt: deadline, retentionMs: 7 * 86400000 }],
-		]);
+		expect(deadlines).toHaveLength(4);
+		expect(new Set(deadlines).size).toBe(1);
+		await server["activityBatches"](async (deadline) => {
+			deadlines.push(deadline);
+			server.services.tracker.draining = true;
+			return 250;
+		});
+		expect(deadlines).toHaveLength(5);
 	} finally {
-		prune.mockRestore();
 		await server.stop();
 	}
 });

@@ -13,6 +13,7 @@ const operationalGauges = [
 	"keyzori_webhook_oldest_seconds",
 	"keyzori_webhook_observed_at_seconds",
 	"keyzori_webhook_backlog_sample_limit",
+	"keyzori_cleanup_events_oldest_seconds",
 	"keyzori_cleanup_resets_backlog",
 	"keyzori_cleanup_resets_oldest_seconds",
 	"keyzori_cleanup_receipts_backlog",

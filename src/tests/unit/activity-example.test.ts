@@ -87,6 +87,39 @@ test("an unrecognized batch cannot be skipped by committing a later cursor", asy
 	}
 });
 
+test("idle live batches skip persistence while cursor advances and events still commit", async () => {
+	const controller = new AbortController();
+	const server = peer(
+		(ws) => ws.send(JSON.stringify(fixtureReady)),
+		(ws) => {
+			for (const cursor of ["saved", "advanced", "advanced"])
+				ws.send(
+					JSON.stringify({ type: "events", data: [], hasMore: false, cursor }),
+				);
+			ws.send(JSON.stringify(batch("delivered", "1")));
+		},
+	);
+	const commits: unknown[] = [];
+	try {
+		await streamEvents({
+			...server,
+			apiKey: "fixture",
+			signal: controller.signal,
+			loadCursor: async () => "saved",
+			handle: async (events, cursor, _signal, previous) => {
+				commits.push([events.length, cursor, previous]);
+				if (cursor === "delivered") controller.abort();
+			},
+		});
+		expect(commits).toEqual([
+			[0, "advanced", "saved"],
+			[1, "delivered", "advanced"],
+		]);
+	} finally {
+		await server.stop();
+	}
+});
+
 test.each([
 	[{ ...fixtureReady, schemaVersion: 2 }, "Invalid activity protocol"],
 	[batch("early", "1"), "Unexpected activity batch"],
@@ -142,7 +175,14 @@ test("resync stages a scan off-socket, discards changed authority and promotes o
 				ws.close(1008);
 			} else {
 				ws.send(JSON.stringify(batch("first-page", "2", true)));
-				ws.send(JSON.stringify(batch("caught-up", "3")));
+				ws.send(
+					JSON.stringify({
+						type: "events",
+						data: [],
+						hasMore: false,
+						cursor: "first-page",
+					}),
+				);
 			}
 		},
 	);
@@ -169,7 +209,7 @@ test("resync stages a scan off-socket, discards changed authority and promotes o
 		expect(writes).toEqual([
 			["discard", "mark-1"],
 			["mark-3", "mark-3", "first-page", false],
-			["mark-3", "first-page", "caught-up", true],
+			["mark-3", "first-page", "first-page", true],
 		]);
 	} finally {
 		controller.abort();
