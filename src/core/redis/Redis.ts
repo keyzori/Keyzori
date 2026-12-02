@@ -26,7 +26,7 @@ export class Redis {
 	constructor(
 		url: string,
 		private readonly timeoutMs = 2000,
-		private readonly maxPending = 256,
+		readonly maxPending = 256,
 	) {
 		if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
 			throw new Error("Invalid Redis timeout");

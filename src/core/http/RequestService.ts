@@ -22,13 +22,11 @@ export class RequestService {
 		private readonly maxInFlight = 128,
 		private readonly peerRequestsPerMinute = 600,
 		private readonly metrics?: Metrics,
+		dependencyCapacity = maxInFlight,
 	) {
-		const controlReserve = Math.min(
-			8,
-			Math.ceil(maxInFlight / 16),
-			maxInFlight - 1,
-		);
-		this.runtimeLimit = maxInFlight - controlReserve;
+		const capacity = Math.min(maxInFlight, dependencyCapacity);
+		const controlReserve = Math.min(8, Math.ceil(capacity / 16), capacity - 1);
+		this.runtimeLimit = capacity - controlReserve;
 	}
 	/** Runs before parsing or database access. Proxies share the direct-peer budget. */
 	admit(request: Request, peer: string | null) {

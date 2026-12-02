@@ -7,7 +7,11 @@ import { KeyGenerator } from "../../core/security/KeyGenerator";
 import { SecretHasher } from "../../core/security/SecretHasher";
 import { settingsDefaults } from "../../plugins/settings/defaults";
 
-function fixture(maxInFlight = 128, peerRequestsPerMinute = 600) {
+function fixture(
+	maxInFlight = 128,
+	peerRequestsPerMinute = 600,
+	poolSize = 10,
+) {
 	const services = new ServerServices(
 		new Config({
 			KZ_DATABASE_URL: "postgresql://fixture:fixture@127.0.0.1:1/keyzori",
@@ -15,8 +19,11 @@ function fixture(maxInFlight = 128, peerRequestsPerMinute = 600) {
 			KZ_MASTER_KEY: new KeyGenerator().master(),
 			KZ_LOG_LEVEL: "error",
 			KZ_MAX_IN_FLIGHT: String(maxInFlight),
+			KZ_DATABASE_POOL_SIZE: String(poolSize),
 			KZ_PEER_REQUESTS_PER_MINUTE: String(peerRequestsPerMinute),
 		}),
+		undefined,
+		{ isolatePublication: true },
 	);
 	const database = spyOn(services.database, "transaction").mockImplementation(
 		async () => {
@@ -51,6 +58,7 @@ function fixture(maxInFlight = 128, peerRequestsPerMinute = 600) {
 			services.activity.stop();
 			services.redis.close();
 			await services.database.close();
+			await services.publicationDatabase?.close();
 			for (const mock of [database, redis, authenticate, settings, ip])
 				mock.mockRestore();
 		},
@@ -199,6 +207,56 @@ test.each([
 			await held.catch(() => undefined);
 			await context.close();
 			read.mockRestore();
+		}
+	},
+);
+
+test.each([
+	{ maxInFlight: 17, poolSize: 2, runtimeLimit: 15 },
+	{ maxInFlight: 512, poolSize: 10, runtimeLimit: 136 },
+	{ maxInFlight: 512, poolSize: 20, runtimeLimit: 248 },
+	{ maxInFlight: 128, poolSize: 10, runtimeLimit: 120 },
+])(
+	"runtime admits $runtimeLimit requests with a $maxInFlight HTTP cap and $poolSize database connections",
+	async ({ maxInFlight, poolSize, runtimeLimit }) => {
+		const context = fixture(maxInFlight, 600, poolSize);
+		context.app.listen({ hostname: "127.0.0.1", port: 0 });
+		const release = Promise.withResolvers<void>();
+		let entered = 0;
+		let holdControls = false;
+		context.redis.mockImplementation(async () => {
+			if (++entered <= runtimeLimit || holdControls) await release.promise;
+			return [1, 60000];
+		});
+		const request = (path: string, method = "GET") =>
+			fetch(new URL(path, context.app.server!.url), { method });
+		const pending = Array.from({ length: runtimeLimit }, () =>
+			request("/validate", "OPTIONS"),
+		);
+		const controls: Promise<Response>[] = [];
+		try {
+			await until(() => entered === runtimeLimit);
+			const overflow = await request("/licenses/consume", "POST");
+			expect(overflow.status).toBe(503);
+			expect(entered).toBe(runtimeLimit);
+			holdControls = true;
+			controls.push(request("/groups"), request("/groups"));
+			await until(() => entered === runtimeLimit + controls.length);
+			holdControls = false;
+			if (runtimeLimit + controls.length === maxInFlight)
+				expect((await request("/groups")).status).toBe(503);
+			expect((await request("/live")).status).toBe(200);
+			release.resolve();
+			await Promise.all(pending);
+			expect(
+				(await Promise.all(controls)).map((response) => response.status),
+			).toEqual([401, 401]);
+			expect(context.services.tracker.active).toBe(0);
+			expect((await request("/licenses/consume", "POST")).status).toBe(401);
+		} finally {
+			release.resolve();
+			await Promise.allSettled([...pending, ...controls]);
+			await context.close();
 		}
 	},
 );

@@ -90,6 +90,7 @@ export class ServerServices {
 			config.maxInFlight,
 			config.peerRequestsPerMinute,
 			this.metrics,
+			Math.min(this.redis.maxPending, 16 * this.database.poolSize),
 		);
 		const idem = new IdempotencyService(
 			this.database,
