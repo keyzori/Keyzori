@@ -2,10 +2,14 @@ import { expect, spyOn, test } from "bun:test";
 import { t } from "elysia";
 import { eq } from "drizzle-orm";
 import { Redis } from "../../core/redis/Redis";
+import { Config } from "../../core/config/Config";
+import { ServerLifecycle } from "../../core/ServerLifecycle";
 import { Metrics } from "../../core/observability/Metrics";
 import { WebhookQueueObserver } from "../../core/observability/WebhookQueueObserver";
 import { observeActivity } from "../../core/observability/observeActivity";
 import { deliveries } from "../../core/database/schema/deliveries";
+import { activityEvents } from "../../core/database/schema/events";
+import { EventService } from "../../plugins/webhooks/EventService";
 import { TestHttp } from "../fixtures/TestHttp";
 import { TestDatabase } from "../fixtures/TestDatabase";
 import { KeyGenerator } from "../../core/security/KeyGenerator";
@@ -50,6 +54,49 @@ test("serve refuses the fixture administrator with the typed schema-phase error 
 		expect(logs).not.toContain(fixture.url);
 	} finally {
 		await fixture.stop();
+	}
+});
+
+test("scheduled publication advances while all foreground SQL connections are reserved", async () => {
+	const fixture = new TestDatabase();
+	const server = new ServerLifecycle(
+		new Config({
+			KZ_DATABASE_URL: fixture.url,
+			KZ_DATABASE_POOL_SIZE: "2",
+			KZ_REDIS_URL: Bun.env.KZ_TEST_REDIS_URL,
+			KZ_MASTER_KEY: new KeyGenerator().master(),
+			KZ_LOG_LEVEL: "error",
+		}),
+	);
+	try {
+		await fixture.start();
+		const event = await fixture.database.transaction((tx) =>
+			new EventService().emit(tx, "settings.updated", {}),
+		);
+		const client = server.services.database.client;
+		using foreground = await client.reserve();
+		using extra = await client
+			.reserve({ signal: AbortSignal.timeout(100) })
+			.catch((error: unknown) => {
+				if (!(error instanceof DOMException) || error.name !== "TimeoutError")
+					throw error;
+				return undefined;
+			});
+		server["dispatch"]();
+		await server["publication"].drain();
+		const [stored] = await fixture.database.orm
+			.select({ sequence: activityEvents.sequence })
+			.from(activityEvents)
+			.where(eq(activityEvents.id, event.id));
+		expect(stored?.sequence).toBe(1n);
+		expect(extra).toBeUndefined();
+		expect(foreground).toBeDefined();
+	} finally {
+		try {
+			await server.stop();
+		} finally {
+			await fixture.stop();
+		}
 	}
 });
 

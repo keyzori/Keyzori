@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { asc, eq, sql } from "drizzle-orm";
+import { NoopLogger, type Logger } from "drizzle-orm/logger";
 import { TypeBoxValidator } from "elysia";
 import { audits } from "../../core/database/schema/audits";
 import { activityEvents } from "../../core/database/schema/events";
@@ -423,6 +424,45 @@ test("definition edits, manual resets, rotation and same-name recreation preserv
 		.from(usageOperations)
 		.where(eq(usageOperations.id, first.data.id));
 	expect(saved?.entries).toEqual(first.data.entries);
+});
+
+test("multi-counter consumption updates the balances together and appends its evidence in one statement", async () => {
+	const issued = await context.licenses.create(
+		{ meters: { upsert: [{ name: "a", limit: "2" }, { name: "z" }] } },
+		context.operation(),
+	);
+	await context.licenses.enable({ ids: [issued.data.id] }, context.operation());
+	const statements: string[] = [];
+	const logger: Logger = NoopLogger.prototype;
+	const observed = spyOn(logger, "logQuery").mockImplementation((query) => {
+		statements.push(query);
+	});
+	try {
+		const accepted = await context.licenses.consume(
+			{ licenseId: issued.data.id, usage: { z: "3", a: "2" } },
+			context.operation(),
+		);
+		expect(
+			accepted.data.entries.map(({ name, after }) => [name, after]),
+		).toEqual([
+			["a", "2"],
+			["z", "3"],
+		]);
+	} finally {
+		observed.mockRestore();
+	}
+	expect(
+		statements.filter((query) => query.includes('update "license_meters"')),
+	).toHaveLength(1);
+	const evidence = statements.filter((query) =>
+		query.includes('insert into "usage_operations"'),
+	);
+	expect(evidence).toHaveLength(1);
+	for (const table of ["audit_logs", "event_resources", "activity_events"])
+		expect(evidence[0]).toContain(`insert into "${table}"`);
+	expect(
+		(await events(issued.data.id)).slice(-2).map((row) => row.event),
+	).toEqual(["meter.limit_reached", "usage.consumed"]);
 });
 
 test("multi-counter rejection rolls back overdue resets, prior increments, crossing events and all evidence", async () => {

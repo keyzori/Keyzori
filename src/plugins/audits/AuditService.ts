@@ -34,27 +34,7 @@ export class AuditService {
 				.where(eq(licenses.id, input.targetId));
 			groupId = row?.groupId ?? null;
 		}
-		const insert = tx.insert(audits).values({
-			groupId,
-			requiredGroupIds: input.requiredGroupIds ?? [],
-			requiresAllGroups: input.requiresAllGroups ?? false,
-			global: input.targetType !== "license" && input.targetType !== "group",
-			id: evidenceId ?? Bun.randomUUIDv7(),
-			action: input.action,
-			actor: {
-				kind: input.actor.kind,
-				id: input.actor.id,
-				name: input.actor.name,
-			},
-			targetType: input.targetType,
-			targetId: input.targetId,
-			requestId: input.requestId,
-			clientIp: input.clientIp || null,
-			hardwareId: input.hardwareId,
-			reason: input.reason,
-			before: input.before,
-			after: input.after,
-		});
+		const insert = this.insert(tx, input, groupId, evidenceId);
 		if (evidenceId) {
 			const rows = await insert
 				.onConflictDoNothing({ target: audits.id })
@@ -81,6 +61,35 @@ export class AuditService {
 				});
 		}
 		return true;
+	}
+	/** Build the append when the caller already holds the target's group context. */
+	insert(
+		tx: $Transaction,
+		input: $AuditInput,
+		groupId: string | null,
+		id: string = Bun.randomUUIDv7(),
+	) {
+		return tx.insert(audits).values({
+			groupId,
+			requiredGroupIds: input.requiredGroupIds ?? [],
+			requiresAllGroups: input.requiresAllGroups ?? false,
+			global: input.targetType !== "license" && input.targetType !== "group",
+			id,
+			action: input.action,
+			actor: {
+				kind: input.actor.kind,
+				id: input.actor.id,
+				name: input.actor.name,
+			},
+			targetType: input.targetType,
+			targetId: input.targetId,
+			requestId: input.requestId,
+			clientIp: input.clientIp || null,
+			hardwareId: input.hardwareId,
+			reason: input.reason,
+			before: input.before,
+			after: input.after,
+		});
 	}
 	changes(before: Record<string, unknown>, after: Record<string, unknown>) {
 		const changed = Object.keys(after).filter(

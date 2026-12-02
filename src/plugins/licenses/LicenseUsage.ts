@@ -1,18 +1,62 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { usageOperations } from "../../core/database/schema/usageOperations";
 import { licenses } from "../../core/database/schema/licenses";
+import { groups } from "../../core/database/schema/groups";
+import { users } from "../../core/database/schema/users";
+import { settings } from "../../core/database/schema/settings";
 import { HttpError } from "../../core/http/HttpError";
 import { InputPolicy } from "../../core/http/InputPolicy";
 import type { AuthService } from "../../core/auth/AuthService";
 import type { Database } from "../../core/database/Database";
 import type { IdempotencyService } from "../../core/security/IdempotencyService";
 import type { AuditService } from "../audits/AuditService";
-import type { Eligibility } from "../validate/Eligibility";
+import { eligibilityColumns, type Eligibility } from "../validate/Eligibility";
+import { meterRowsColumn } from "../validate/ValidationSnapshot";
 import type { EventService } from "../webhooks/EventService";
 import type { LicenseContext } from "./LicenseContext";
 import type { MeterService } from "./MeterService";
 import type { $MeterAdjustment, $UsageConsume } from "../../types/licenses";
 import type { $Operation } from "../../types/operation";
+import type { $Transaction } from "../../types/database";
+
+/** Read under the licence row lock so a queued request sees the previous commit. */
+export async function readUsageSnapshot(
+	tx: $Transaction,
+	licenseId: string,
+	principalId: string,
+	key: string,
+	hardwareId: string | undefined,
+	clientIp: string,
+) {
+	const [snapshot] = await tx
+		.select({
+			...eligibilityColumns(hardwareId, clientIp),
+			now: sql<Date>`clock_timestamp()`,
+			meters: meterRowsColumn(),
+			receipt: {
+				id: usageOperations.id,
+				groupId: usageOperations.groupId,
+				fingerprint: usageOperations.fingerprint,
+				createdAt: usageOperations.createdAt,
+				entries: usageOperations.entries,
+			},
+		})
+		.from(licenses)
+		.leftJoin(groups, eq(groups.id, licenses.groupId))
+		.leftJoin(users, eq(users.id, licenses.userId))
+		.leftJoin(settings, eq(settings.id, 1))
+		.leftJoin(
+			usageOperations,
+			and(
+				eq(usageOperations.licenseId, licenses.id),
+				eq(usageOperations.principalId, principalId),
+				eq(usageOperations.idempotencyKey, key),
+			),
+		)
+		.where(eq(licenses.id, licenseId));
+	if (!snapshot) throw new Error("Locked licence is missing");
+	return snapshot;
+}
 
 /** Atomic counter mutations and accepted-operation receipts. */
 export class LicenseUsage {
@@ -56,29 +100,31 @@ export class LicenseUsage {
 				const { principal, rows } = targets.state(tx);
 				const license = rows[0];
 				if (!license) throw new HttpError("NOT_FOUND");
-				const now = await this.context.now(tx, principal);
-				const decision = await this.eligibility.check(
+				// A waiting licence lock can see a newer version. Start a fresh statement
+				// after acquiring it to see the winning receipt, counters and policy.
+				const snapshot = await readUsageSnapshot(
+					tx,
+					license.id,
+					principal.id,
+					key,
+					input.hardwareId,
+					operation.clientIp,
+				);
+				const { now, receipt: existing } = snapshot;
+				this.auth.requireUnexpired(principal, now);
+				const decision = await this.eligibility.decide(
 					tx,
 					license,
 					input,
 					operation.clientIp,
 					now,
+					snapshot,
 				);
 				if (decision.code !== "VALID")
 					throw new HttpError("CONFLICT", {
 						license: decision.code,
 						reason: decision.message,
 					});
-				const [existing] = await tx
-					.select()
-					.from(usageOperations)
-					.where(
-						and(
-							eq(usageOperations.licenseId, license.id),
-							eq(usageOperations.principalId, principal.id),
-							eq(usageOperations.idempotencyKey, key),
-						),
-					);
 				if (existing) {
 					this.auth.requireGroup(principal, existing.groupId);
 					if (existing.fingerprint !== fingerprint)
@@ -86,7 +132,7 @@ export class LicenseUsage {
 					return {
 						data: {
 							id: existing.id,
-							licenseId: existing.licenseId,
+							licenseId: license.id,
 							consumedAt: existing.createdAt.toISOString(),
 							replayed: true,
 							entries: existing.entries,
@@ -97,9 +143,9 @@ export class LicenseUsage {
 					...this.context.evidence(operation, license.id),
 					groupId: license.groupId,
 				};
-				const counters = await this.meters.effective(
+				const counters = await this.meters.resetDue(
 					tx,
-					license.id,
+					snapshot.meters,
 					evidence,
 					now,
 				);
@@ -111,27 +157,37 @@ export class LicenseUsage {
 					now,
 				);
 				const id = Bun.randomUUIDv7();
-				await tx.insert(usageOperations).values({
-					id,
-					licenseId: license.id,
-					groupId: license.groupId,
-					principalId: principal.id,
-					idempotencyKey: key,
-					fingerprint,
-					requestId: operation.requestId,
-					entries,
-					createdAt: now,
-				});
-				await this.audit.record(tx, {
-					...evidence,
-					action: "usage.consumed",
-					after: { operationId: id, entries },
-				});
+				const receipt = tx.$with("accepted_usage").as(
+					tx.insert(usageOperations).values({
+						id,
+						licenseId: license.id,
+						groupId: license.groupId,
+						principalId: principal.id,
+						idempotencyKey: key,
+						fingerprint,
+						requestId: operation.requestId,
+						entries,
+						createdAt: now,
+					}),
+				);
+				const audit = tx.$with("usage_audit").as(
+					this.audit.insert(
+						tx,
+						{
+							...evidence,
+							action: "usage.consumed",
+							after: { operationId: id, entries },
+						},
+						license.groupId,
+					),
+				);
 				await this.events.emit(
 					tx,
 					"usage.consumed",
 					{ licenseId: license.id, groupId: license.groupId, operationId: id },
 					now,
+					{},
+					[receipt, audit],
 				);
 				return {
 					data: {

@@ -78,6 +78,7 @@ export class ActivityService {
 			streamBackpressureClose?(): void;
 		},
 		private readonly settings?: Pick<SettingsService, "read">,
+		private readonly publicationDatabase = database,
 	) {
 		this.options = activityOptions(options);
 		if (!Number.isSafeInteger(maxStreams) || maxStreams < 1)
@@ -91,7 +92,7 @@ export class ActivityService {
 	async publish(limit = 100, deadlineAt?: number) {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
 			throw new RangeError("Invalid publication batch limit");
-		return this.database.transaction(
+		return this.publicationDatabase.transaction(
 			async (tx) => {
 				const [state] = await tx
 					.select()

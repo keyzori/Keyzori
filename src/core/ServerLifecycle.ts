@@ -71,7 +71,9 @@ export class ServerLifecycle {
 			shutdownBudget.totalMs > 29000
 		)
 			throw new Error("Invalid shutdown budgets");
-		this.services = new ServerServices(config);
+		this.services = new ServerServices(config, undefined, {
+			isolatePublication: true,
+		});
 		this.app = createApp(
 			this.services,
 			this.services.tracker,
@@ -320,6 +322,9 @@ export class ServerLifecycle {
 				attempt("listener_close", () => this.app.server?.stop(true)),
 				attempt("redis_close", () => service.redis.close()),
 				attempt("postgresql_close", () => service.database.close()),
+				attempt("publication_postgresql_close", () =>
+					service.publicationDatabase?.close(),
+				),
 			]),
 			started + this.shutdownBudget.totalMs,
 		);

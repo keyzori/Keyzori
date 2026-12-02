@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { NoopLogger, type Logger } from "drizzle-orm/logger";
 import { TestContext } from "../fixtures/TestContext";
 import { meters } from "../../core/database/schema/meters";
 import { licenses } from "../../core/database/schema/licenses";
 import { receipts } from "../../core/database/schema/receipts";
 import { usageOperations } from "../../core/database/schema/usageOperations";
 import { KeyGenerator } from "../../core/security/KeyGenerator";
+import type { $ValidationCode } from "../../types/validation";
 
 const context = new TestContext();
 beforeAll(() => context.start());
@@ -22,6 +24,186 @@ async function active(limit: string | null = "1") {
 	await context.licenses.enable({ ids: [issued.data.id] }, context.operation());
 	return issued;
 }
+
+test("validation reads current policy and meter balances together after locking the key", async () => {
+	const issued = await active("10");
+	const statements: string[] = [];
+	const logger: Logger = NoopLogger.prototype;
+	const observe = spyOn(logger, "logQuery").mockImplementation((query) => {
+		if (/from "(licenses|settings|license_meters)"/i.test(query))
+			statements.push(query);
+	});
+	try {
+		const result = await context.validation.validate(
+			{ license: issued.credential },
+			context.operation(),
+		);
+		expect(result.data.valid).toBe(true);
+		expect(result.data.license?.meters[0]?.limit).toBe("10");
+		expect(statements).toHaveLength(2);
+		expect(statements[0]).toContain("for share");
+		expect(statements[1]).toContain('"settings"');
+		expect(statements[1]).toContain('"license_meters"');
+	} finally {
+		observe.mockRestore();
+	}
+});
+
+test("a queued validation sees the meter and database instant after its licence lock", async () => {
+	const issued = await active("10");
+	const held = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const writer = context.database.orm.transaction(async (tx) => {
+		await tx
+			.select({ id: licenses.id })
+			.from(licenses)
+			.where(eq(licenses.id, issued.data.id))
+			.for("update");
+		held.resolve();
+		await release.promise;
+		const [changed] = await tx
+			.update(meters)
+			.set({ value: "7" })
+			.where(eq(meters.licenseId, issued.data.id))
+			.returning({ now: sql<Date>`clock_timestamp()` });
+		if (!changed) throw new Error("Missing meter fixture");
+		return changed.now;
+	});
+	await held.promise;
+	const validation = context.validation.validate(
+		{ license: issued.credential },
+		context.operation(),
+	);
+	try {
+		await context.fixture.waitForBlockedQuery('%from "licenses"%for share%');
+	} finally {
+		release.resolve();
+	}
+	const [writtenAt, result] = await Promise.all([writer, validation]);
+	expect(result.data.license?.meters[0]?.value).toBe("7");
+	expect(Date.parse(result.data.evaluatedAt)).toBeGreaterThanOrEqual(
+		writtenAt.getTime(),
+	);
+});
+
+test("concurrent validation batches preserve each key, policy input and meter view", async () => {
+	const limited = await active("3");
+	const keys = [limited, await active("17")];
+	await context.licenses.update(
+		{ ids: [limited.data.id], changes: { deviceLimit: 1, ipLimit: 1 } },
+		context.operation(),
+	);
+	await context.licenses.register(
+		{ licenseId: limited.data.id, hardwareId: "known" },
+		context.operation(),
+		"device",
+	);
+	await context.licenses.register(
+		{ licenseId: limited.data.id, ip: "127.0.0.1" },
+		context.operation(),
+		"ip",
+	);
+	const arrived = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const ping = context.redis.ping.bind(context.redis);
+	let ready = 0;
+	const gate = spyOn(context.redis, "ping").mockImplementation(
+		async (deadline) => {
+			const available = await ping(deadline);
+			if (++ready === 16) arrived.resolve();
+			await release.promise;
+			return available;
+		},
+	);
+	const logger: Logger = NoopLogger.prototype;
+	let locks = 0;
+	const observe = spyOn(logger, "logQuery").mockImplementation((query) => {
+		if (query.includes('from "licenses"') && query.includes("for share"))
+			locks++;
+	});
+	try {
+		const work = Array.from({ length: 16 }, (_, i) => {
+			const key = keys[i % 2]!;
+			return context.validation.validate(
+				{
+					license: key.credential,
+					hardwareId: i === 2 ? "unknown" : "known",
+					expectedGroupId: i === 5 ? Bun.randomUUIDv7() : null,
+				},
+				{
+					...context.operation(),
+					clientIp: i === 4 ? "127.0.0.2" : "127.0.0.1",
+				},
+			);
+		});
+		await arrived.promise;
+		release.resolve();
+		const results = await Promise.all(work);
+		const denials = new Map<number, $ValidationCode>([
+			[2, "DEVICE_NOT_REGISTERED"],
+			[4, "IP_NOT_REGISTERED"],
+			[5, "GROUP_NOT_ALLOWED"],
+		]);
+		for (const [i, result] of results.entries()) {
+			expect(result.data.code).toBe(denials.get(i) ?? "VALID");
+			expect(result.data.license?.id).toBe(keys[i % 2]!.data.id);
+			expect(result.data.license?.meters[0]?.limit).toBe(i % 2 ? "17" : "3");
+		}
+		expect(locks).toBeLessThan(8);
+	} finally {
+		release.resolve();
+		observe.mockRestore();
+		gate.mockRestore();
+	}
+});
+
+test("a locked credential shares one waiter and leaves other validations and deadlines independent", async () => {
+	const busy = await active();
+	const other = await active();
+	const held = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const writer = context.database.orm.transaction(async (tx) => {
+		await tx
+			.select({ id: licenses.id })
+			.from(licenses)
+			.where(eq(licenses.id, busy.data.id))
+			.for("update");
+		held.resolve();
+		await release.promise;
+	});
+	await held.promise;
+	const lookup = (key: string, deadlineAt: number) =>
+		context.validation.validate(
+			{ license: key },
+			{ ...context.operation(), deadlineAt },
+		);
+	const deadline = Date.now() + 3500;
+	const first = lookup(busy.credential, deadline);
+	const pending = [first];
+	try {
+		await context.fixture.waitForBlockedQuery('%from "licenses"%for share%');
+		pending.push(
+			...Array.from({ length: 12 }, () => lookup(busy.credential, deadline)),
+		);
+		const short = expect(
+			lookup(busy.credential, Date.now() + 200),
+		).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+		expect((await lookup(other.credential, deadline)).data.valid).toBe(true);
+		await short;
+		const [locks] = await context.database
+			.client`select count(*)::int as waiters from pg_stat_activity
+			where datname = current_database() and wait_event_type = 'Lock'
+			and query like '%from "licenses"%for share%'`;
+		expect(locks?.waiters).toBe(1);
+	} finally {
+		release.resolve();
+		await writer;
+		await Promise.all(pending);
+	}
+	expect(
+		(await Promise.all(pending)).every((result) => result.data.valid),
+	).toBe(true);
+});
 
 test("validation returns full data without consuming; exhausted counters do not invalidate", async () => {
 	const issued = await active();

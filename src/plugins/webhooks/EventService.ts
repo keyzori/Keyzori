@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type WithSubquery } from "drizzle-orm";
 import { licenses } from "../../core/database/schema/licenses";
 import {
 	activityEvents,
@@ -108,8 +108,9 @@ export class EventService {
 		data: NoInfer<$EventInput<E>>,
 		now = new Date(),
 		authority: $EventAuthority = {},
+		writes: WithSubquery[] = [],
 	) {
-		return this.emitChecked(tx, event, data, now, authority);
+		return this.emitChecked(tx, event, data, now, authority, writes);
 	}
 
 	/** Registry-driven producers (for example audit actions) still validate exact payloads. */
@@ -119,6 +120,7 @@ export class EventService {
 		input: unknown,
 		now = new Date(),
 		authority: $EventAuthority = {},
+		writes: WithSubquery[] = [],
 	) {
 		if (!input || typeof input !== "object" || Array.isArray(input))
 			throw new Error("Invalid event data");
@@ -180,35 +182,68 @@ export class EventService {
 			createdAt: now.toISOString(),
 		});
 		const resource = resourceOf(validated);
-		// The upsert holds a per-resource lock through COMMIT. Allocate ordinal only
-		// afterwards: later revisions cannot become visible before an earlier one.
-		const [version] = await tx
-			.insert(eventResources)
-			.values({ ...resource, revision: 1n })
-			.onConflictDoUpdate({
-				target: [eventResources.type, eventResources.id],
-				set: { revision: sql`${eventResources.revision} + 1` },
-			})
-			.returning();
-		if (!version) throw new Error("Event resource revision unavailable");
+		// Read the locked revision as the source row of the event INSERT.
+		// Its ordinal is allocated only after the resource upsert has completed.
+		const version = tx.$with("event_version").as(
+			tx
+				.insert(eventResources)
+				.values({ ...resource, revision: 1n })
+				.onConflictDoUpdate({
+					target: [eventResources.type, eventResources.id],
+					set: { revision: sql`${eventResources.revision} + 1` },
+				})
+				.returning({ revision: eventResources.revision }),
+		);
+		const envelope = { ...validated, resource: { ...resource, revision: "1" } };
+		const encoded = JSON.stringify(envelope);
+		const bytes = Buffer.byteLength(encoded);
+		// A positive bigint revision has at most 19 digits. Near the budget,
+		// evaluate its exact length before inserting the envelope.
+		const withinBudget =
+			bytes + 18 > 32768
+				? sql`${bytes - 1}::integer + length(${version.revision}::text) <= 32768`
+				: undefined;
+		const [stored] = await tx
+			.with(...writes, version)
+			.insert(activityEvents)
+			.select(
+				tx
+					.select({
+						id: sql`${id}::uuid`.as("id"),
+						event: sql`${event}::text`.as("event"),
+						groupId:
+							sql`${"groupId" in validated.data ? validated.data.groupId : null}::uuid`.as(
+								"groupId",
+							),
+						requiredGroupIds:
+							sql`array(select jsonb_array_elements_text(${JSON.stringify(requiredGroupIds)}::text::jsonb)::uuid)`.as(
+								"requiredGroupIds",
+							),
+						requiresAllGroups:
+							sql`${authority.requiresAllGroups ?? false}::boolean`.as(
+								"requiresAllGroups",
+							),
+						global:
+							sql`${!scoped || (event === "validation.failed" && licenseId == null)}::boolean`.as(
+								"global",
+							),
+						payload:
+							sql`jsonb_set(${encoded}::text::jsonb, '{resource,revision}', to_jsonb(${version.revision}::text))`.as(
+								"payload",
+							),
+						resourceType: sql`${resource.type}::text`.as("resourceType"),
+						resourceId: sql`${resource.id}::text`.as("resourceId"),
+						resourceRevision: version.revision,
+						createdAt: sql`${now.toISOString()}::timestamptz`.as("createdAt"),
+					})
+					.from(version)
+					.where(withinBudget),
+			)
+			.returning({ revision: activityEvents.resourceRevision });
+		if (!stored) throw new Error("Event payload exceeds budget");
 		const payload = readEventEnvelope({
-			...validated,
-			resource: { ...resource, revision: String(version.revision) },
-		});
-		if (Buffer.byteLength(JSON.stringify(payload)) > 32768)
-			throw new Error("Event payload exceeds budget");
-		await tx.insert(activityEvents).values({
-			id: payload.id,
-			event,
-			groupId: "groupId" in payload.data ? payload.data.groupId : null,
-			requiredGroupIds,
-			requiresAllGroups: authority.requiresAllGroups ?? false,
-			global: !scoped || (event === "validation.failed" && licenseId == null),
-			payload,
-			resourceType: resource.type,
-			resourceId: resource.id,
-			resourceRevision: version.revision,
-			createdAt: now,
+			...envelope,
+			resource: { ...resource, revision: String(stored.revision) },
 		});
 		return payload;
 	}

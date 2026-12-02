@@ -19,6 +19,7 @@ import { KeyGenerator } from "../../core/security/KeyGenerator";
 import { AuditService } from "../../plugins/audits/AuditService";
 import { LicenseDeletion } from "../../plugins/licenses/LicenseDeletion";
 import { LicenseService } from "../../plugins/licenses/LicenseService";
+import { readUsageSnapshot } from "../../plugins/licenses/LicenseUsage";
 import {
 	LicenseView,
 	summaryColumns,
@@ -27,6 +28,7 @@ import { MeterService } from "../../plugins/licenses/MeterService";
 import { SettingsService } from "../../plugins/settings/SettingsService";
 import { EventService } from "../../plugins/webhooks/EventService";
 import { Eligibility } from "../../plugins/validate/Eligibility";
+import { validationSnapshot } from "../../plugins/validate/ValidationSnapshot";
 import type { $Principal } from "../../types/auth";
 import type { $Transaction } from "../../types/database";
 import type { $ResourceSort } from "../../types/query";
@@ -610,26 +612,36 @@ test("eligibility reads only parent policy fields, independent of parent metadat
 	if (!license?.groupId || !license.userId)
 		throw new Error("Expected linked eligibility fixture");
 	const checked = await observed(() =>
-		database.transaction((tx) =>
-			new Eligibility(settings, ip).check(
+		database.transaction(async (tx) => {
+			const policy = await readUsageSnapshot(
+				tx,
+				license.id,
+				root.id,
+				"no-existing-receipt",
+				undefined,
+				"127.0.0.1",
+			);
+			return new Eligibility(settings, ip).decide(
 				tx,
 				license,
 				{},
 				"127.0.0.1",
 				new Date(createdBase),
-			),
-		),
+				policy,
+			);
+		}),
 	);
 	expect(checked.result.code).toBe("VALID");
 	for (const table of ["groups", "users"]) {
 		const selections = checked.statements.filter((entry) =>
-			entry.sql.includes(`from "${table}"`),
+			entry.sql.includes(`join "${table}"`),
 		);
 		expect(selections).toHaveLength(1);
-		const selection = selections[0]?.sql.split(" from ")[0];
-		expect(selection).toContain("enabled");
-		expect(selection).not.toContain("metadata");
-		expect(selection).not.toContain("notes");
+		const selection = selections[0]?.sql;
+		expect(selection).toContain(`"${table}"."enabled"`);
+		expect(selection).toContain(`"${table}"."disabled_reason"`);
+		expect(selection).not.toContain(`"${table}"."metadata"`);
+		expect(selection).not.toContain(`"${table}"."notes"`);
 	}
 });
 
@@ -807,9 +819,9 @@ test("projection reuse separates schedules and request instants and preserves va
 		});
 		const validation = await new LicenseView(metering).validation(
 			tx,
-			license,
-			clock.now,
+			await validationSnapshot(tx, license.id, undefined, "127.0.0.1"),
 		);
+		if (!validation) throw new Error("Missing validation view");
 		expect(validation).not.toHaveProperty("notes");
 		expect(validation.group).not.toHaveProperty("notes");
 		expect(validation.user).not.toHaveProperty("notes");

@@ -1,4 +1,4 @@
-import { asc, eq, getColumns } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { groups } from "../../core/database/schema/groups";
 import { users } from "../../core/database/schema/users";
 import { hardware } from "../../core/database/schema/hardware";
@@ -7,6 +7,7 @@ import { meters } from "../../core/database/schema/meters";
 import { licenses } from "../../core/database/schema/licenses";
 import type { $Transaction } from "../../types/database";
 import type { $License, $LicenseAdmin } from "../../types/licenses";
+import type { ValidationSnapshot } from "../validate/ValidationSnapshot";
 import type { MeterService } from "./MeterService";
 
 export const summaryColumns = {
@@ -100,26 +101,12 @@ export class LicenseView {
 			registeredIps: addresses.map((entry) => entry.ip),
 		};
 	}
-	async validation(tx: $Transaction, row: $License, now: Date) {
-		const { notes: _groupNotes, ...groupColumns } = getColumns(groups);
-		const { notes: _userNotes, ...userColumns } = getColumns(users);
-		const [related] =
-			row.groupId || row.userId
-				? await tx
-						.select({ group: groupColumns, user: userColumns })
-						.from(licenses)
-						.leftJoin(groups, eq(groups.id, licenses.groupId))
-						.leftJoin(users, eq(users.id, licenses.userId))
-						.where(eq(licenses.id, row.id))
-				: [];
-		const group = related?.group;
-		const user = related?.user;
-		const counters = await tx
-			.select()
-			.from(meters)
-			.where(eq(meters.licenseId, row.id))
-			.orderBy(asc(meters.name));
-		const projected = await this.metering.projectMany(tx, counters, now);
+	async validation(
+		tx: $Transaction,
+		{ license: row, now, group, user, meters }: ValidationSnapshot,
+	) {
+		if (!row) return null;
+		const projected = await this.metering.projectMany(tx, meters, now);
 		return {
 			id: row.id,
 			enabled: row.enabled,
@@ -132,7 +119,6 @@ export class LicenseView {
 						name: group.name,
 						enabled: group.enabled,
 						metadata: group.metadata,
-
 						disabledReason: group.disabledReason,
 						keyFormat: group.keyFormat,
 						createdBy: group.createdBy,
@@ -147,7 +133,6 @@ export class LicenseView {
 						name: user.name,
 						enabled: user.enabled,
 						metadata: user.metadata,
-
 						disabledReason: user.disabledReason,
 						createdBy: user.createdBy,
 						updatedBy: user.updatedBy,

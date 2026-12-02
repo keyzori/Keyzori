@@ -7,11 +7,12 @@ import type { RateLimiter } from "./RateLimiter";
 import type { SettingsService } from "../../plugins/settings/SettingsService";
 import type { $Principal } from "../../types/auth";
 import type { $Operation } from "../../types/operation";
-import type { Access } from "./operations";
+import { operationFor, type Access } from "./operations";
 import type { Metrics, AdmissionFailure } from "../observability/Metrics";
 
 export class RequestService {
 	private readonly admitted = new WeakMap<Request, Promise<$Operation>>();
+	private readonly runtimeLimit: number;
 	constructor(
 		private readonly auth: AuthService,
 		private readonly ip: ClientIpResolver,
@@ -21,27 +22,44 @@ export class RequestService {
 		private readonly maxInFlight = 128,
 		private readonly peerRequestsPerMinute = 600,
 		private readonly metrics?: Metrics,
-	) {}
+	) {
+		const controlReserve = Math.min(
+			8,
+			Math.ceil(maxInFlight / 16),
+			maxInFlight - 1,
+		);
+		this.runtimeLimit = maxInFlight - controlReserve;
+	}
 	/** Runs before parsing or database access. Proxies share the direct-peer budget. */
 	async admit(request: Request, peer: string | null) {
 		const context = this.tracker.begin(request);
 		if (this.tracker.draining) this.unavailable("draining");
-		if (this.tracker.active > this.maxInFlight) this.unavailable("capacity");
+		if (request.url.length > 8192) throw new HttpError("INVALID_REQUEST");
+		const operation = operationFor(
+			request.method,
+			new URL(request.url).pathname,
+		);
+		const live =
+			(request.method === "GET" || request.method === "HEAD") &&
+			operation?.path === "/live";
+		const runtime =
+			!operation ||
+			operation.path === "/validate" ||
+			operation.path === "/licenses/consume";
+		const lane = live ? "live" : runtime ? "runtime" : "control";
+		if (
+			!this.tracker.acquire(request, lane, this.maxInFlight, this.runtimeLimit)
+		)
+			this.unavailable("capacity");
 		if (!peer) this.unavailable("peer_missing");
 		if (
-			request.url.length > 8192 ||
 			Array.from(request.headers).reduce(
 				(size, [key, value]) => size + key.length + value.length,
 				0,
 			) > 16384
 		)
 			throw new HttpError("INVALID_REQUEST");
-		const path = new URL(request.url).pathname.replace(/\/$/, "");
-		if (
-			(request.method === "GET" || request.method === "HEAD") &&
-			path === "/live"
-		)
-			return;
+		if (live) return;
 		await this.checkLimit(
 			`peer:${peer}`,
 			this.peerRequestsPerMinute,

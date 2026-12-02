@@ -2,11 +2,19 @@ import type { Metrics } from "../observability/Metrics";
 import type { $TrackedRequest } from "../../types/http";
 import { operationFor } from "./operations";
 
+type AdmissionLane = "live" | "runtime" | "control";
+
 export class RequestTracker {
 	private readonly requests = new WeakMap<
 		Request,
-		{ context: $TrackedRequest; clock: number; finished: boolean }
+		{
+			context: $TrackedRequest;
+			clock: number;
+			finished: boolean;
+			lane?: AdmissionLane;
+		}
 	>();
+	private readonly admitted = { live: 0, runtime: 0, control: 0 };
 	draining = false;
 	active = 0;
 	constructor(private readonly metrics?: Metrics) {}
@@ -60,6 +68,28 @@ export class RequestTracker {
 		this.metrics?.start();
 		return entry;
 	}
+	/** Count only requests that acquired a slot. Release them in the outer fetch. */
+	acquire(
+		request: Request,
+		lane: AdmissionLane,
+		maxInFlight: number,
+		runtimeLimit: number,
+	) {
+		const entry = this.requests.get(request);
+		if (!entry || entry.finished) return false;
+		if (entry.lane) return true;
+		const { live, runtime, control } = this.admitted;
+		if (
+			lane === "live"
+				? live >= 1
+				: runtime + control >= maxInFlight ||
+					(lane === "runtime" && runtime >= runtimeLimit)
+		)
+			return false;
+		entry.lane = lane;
+		this.admitted[lane]++;
+		return true;
+	}
 	finish(request: Request, route: string, status: number) {
 		const entry = this.requests.get(request);
 		if (!entry || entry.finished) return;
@@ -67,6 +97,7 @@ export class RequestTracker {
 		// Keep the identity weakly held without reacquiring its admission slot.
 		entry.finished = true;
 		this.active--;
+		if (entry.lane) this.admitted[entry.lane]--;
 		const method = [
 			"GET",
 			"HEAD",

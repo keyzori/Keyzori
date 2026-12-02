@@ -1,6 +1,7 @@
 import { IdempotencyService } from "../../core/security/IdempotencyService";
 import { eq } from "drizzle-orm";
 import { settings } from "../../core/database/schema/settings";
+import { ReadBatch } from "../../core/database/ReadBatch";
 import { settingsDefaults } from "./defaults";
 import { TypeBoxValidator } from "elysia";
 import { settingsModel } from "./model";
@@ -17,19 +18,39 @@ import type { $RequestContext } from "../../types/http";
 const storedSettings = new TypeBoxValidator(settingsModel.value);
 
 export class SettingsService {
+	private readonly reads = new ReadBatch<null, $Settings>(
+		async (keys, deadline) => {
+			// PostgreSQL runs both commands in one implicit transaction. The read
+			// gets a fresh snapshot after any wait for a policy change to commit.
+			const [, rows] = await this.database.read(
+				(connection) =>
+					connection<
+						[unknown, Pick<typeof settings.$inferSelect, "version" | "value">[]]
+					>`
+				select pg_advisory_xact_lock_shared(6284, 1);
+				select version, value from settings where id = 1`.simple(),
+				deadline,
+			);
+			const value = this.decode(rows[0]);
+			return keys.map(() => structuredClone(value));
+		},
+	);
 	constructor(
 		private readonly database: Database,
 		private readonly audit: AuditService,
 		private readonly ip: ClientIpResolver,
 	) {}
 	async read(tx?: $Transaction, deadlineAt?: number): Promise<$Settings> {
-		if (!tx)
-			return this.database.transaction(
-				(transaction) => this.read(transaction),
-				"read",
-				deadlineAt,
-			);
+		if (!tx) return this.reads.get(null, deadlineAt);
 		const [row] = await tx.select().from(settings).where(eq(settings.id, 1));
+		return this.decode(row);
+	}
+	decode(
+		row:
+			| Pick<typeof settings.$inferSelect, "version" | "value">
+			| null
+			| undefined,
+	): $Settings {
 		if (row && (row.version !== 1 || !storedSettings.Check(row.value)))
 			throw new Error(
 				"Stored settings schema is invalid; restore or repair explicitly",

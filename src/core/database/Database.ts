@@ -1,5 +1,6 @@
-import { SQL } from "bun";
+import { SQL, type ReservedSQL } from "bun";
 import { drizzle } from "drizzle-orm/bun-sql";
+import { bunSqlPgCodecs } from "drizzle-orm/bun-sql/postgres/codecs";
 import { sql } from "drizzle-orm";
 import type { $Transaction } from "../../types/database";
 import { DatabaseFailure, HttpError } from "../http/HttpError";
@@ -22,6 +23,7 @@ const schemaBudgets = {
 export class Database {
 	readonly client;
 	readonly orm;
+	private readonly codecs;
 	constructor(
 		url: string,
 		poolSize = 10,
@@ -36,12 +38,14 @@ export class Database {
 			idleTimeout: 30,
 			connection: {
 				search_path: "public, pg_temp",
+				default_transaction_isolation: "read committed",
 				statement_timeout: "12000",
 				lock_timeout: "5000",
 				idle_in_transaction_session_timeout: "15000",
 			},
 		});
-		this.orm = drizzle({ client: this.client });
+		this.codecs = bunSqlPgCodecs(this.client);
+		this.orm = drizzle({ client: this.client, codecs: this.codecs });
 	}
 	async ping(deadlineAt = Date.now() + 4000) {
 		await this.transaction(
@@ -85,48 +89,42 @@ export class Database {
 			Date.now() + budget.total,
 		);
 		try {
-			using reserved = await this.client.reserve({
-				signal: AbortSignal.timeout(
-					Math.min(budget.reserve, this.remaining(deadline)),
-				),
-			});
-			this.remaining(deadline);
-			let callbackFinished: Promise<unknown> = Promise.resolve();
-			let closing: Promise<void> | undefined;
-			const timer = setTimeout(() => {
-				closing = reserved.close({ timeout: 0 }).catch(() => undefined);
-			}, this.remaining(deadline));
-			try {
-				return await drizzle({ client: reserved }).transaction(
-					(tx) => {
-						const workResult = (async () => {
-							const remaining = this.remaining(deadline);
-							await tx.execute(sql`select
+			return await this.withReservation(
+				deadline,
+				budget.reserve,
+				async (reserved) => {
+					let callbackFinished: Promise<unknown> = Promise.resolve();
+					try {
+						return await drizzle({
+							client: reserved,
+							codecs: this.codecs,
+						}).transaction((tx) => {
+							const workResult = (async () => {
+								const remaining = this.remaining(deadline);
+								const lock =
+									topology === "write"
+										? sql`, pg_advisory_xact_lock(6284, 1)`
+										: topology === "read"
+											? sql`, pg_advisory_xact_lock_shared(6284, 1)`
+											: sql``;
+								await tx.execute(sql`select
 					case when current_setting('server_version_num')::integer >= 170000 then
 						set_config('transaction_timeout', ${`${remaining}ms`}, true) end,
 					set_config('statement_timeout', ${`${Math.min(budget.statement, remaining)}ms`}, true),
-					set_config('lock_timeout', ${`${Math.min(budget.lock, remaining)}ms`}, true)`);
-							if (topology !== "none")
-								await tx.execute(
-									topology === "write"
-										? sql`select pg_advisory_xact_lock(6284, 1)`
-										: sql`select pg_advisory_xact_lock_shared(6284, 1)`,
-								);
-							this.remaining(deadline);
-							const result = await work(tx);
-							this.remaining(deadline);
-							return result;
-						})();
-						callbackFinished = workResult.catch(() => undefined);
-						return workResult;
-					},
-					{ isolationLevel: "read committed" },
-				);
-			} finally {
-				await callbackFinished;
-				clearTimeout(timer);
-				await closing;
-			}
+					set_config('lock_timeout', ${`${Math.min(budget.lock, remaining)}ms`}, true)${lock}`);
+								this.remaining(deadline);
+								const result = await work(tx);
+								this.remaining(deadline);
+								return result;
+							})();
+							callbackFinished = workResult.catch(() => undefined);
+							return workResult;
+						});
+					} finally {
+						await callbackFinished;
+					}
+				},
+			);
 		} catch (error) {
 			if (Date.now() >= deadline) throw new DatabaseFailure("TIMEOUT");
 			const cause = this.unavailable(error);
@@ -137,6 +135,52 @@ export class Database {
 			else if (this.retryableConflict(error))
 				this.metrics?.transactionRollback("conflict");
 			throw error;
+		}
+	}
+	/** A read-only wire operation. Its deadline covers both pool wait and execution. */
+	async read<T>(
+		work: (connection: ReservedSQL) => Promise<T>,
+		deadlineAt?: number,
+	) {
+		if (deadlineAt !== undefined && !Number.isSafeInteger(deadlineAt))
+			throw new Error("Invalid database deadline");
+		const deadline = Math.min(
+			deadlineAt ?? Infinity,
+			Date.now() + requestBudget.total,
+		);
+		try {
+			const result = await this.withReservation(
+				deadline,
+				requestBudget.reserve,
+				work,
+			);
+			this.remaining(deadline);
+			return result;
+		} catch (error) {
+			const cause =
+				Date.now() >= deadline ? "TIMEOUT" : this.unavailable(error);
+			throw this.failure(cause ? new DatabaseFailure(cause) : error);
+		}
+	}
+	private async withReservation<T>(
+		deadline: number,
+		reserveMs: number,
+		work: (connection: ReservedSQL) => Promise<T>,
+	) {
+		using reserved = await this.client.reserve({
+			signal: AbortSignal.timeout(
+				Math.min(reserveMs, this.remaining(deadline)),
+			),
+		});
+		let closing: Promise<void> | undefined;
+		const timer = setTimeout(() => {
+			closing = reserved.close({ timeout: 0 }).catch(() => undefined);
+		}, this.remaining(deadline));
+		try {
+			return await work(reserved);
+		} finally {
+			clearTimeout(timer);
+			await closing;
 		}
 	}
 	private failure(error: unknown) {

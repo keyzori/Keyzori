@@ -62,6 +62,9 @@ test.each(["schema", "dependencies", "publication"])(
 			return 0;
 		});
 		const stopRedis = spyOn(server.services.redis, "close");
+		const publicationDatabase = server.services.publicationDatabase;
+		if (!publicationDatabase) throw new Error("Expected a publication pool");
+		const stopPublicationDatabase = spyOn(publicationDatabase, "close");
 		const listen = spyOn(server.app, "listen").mockImplementation(() => {
 			throw new Error("Unexpected listener");
 		});
@@ -74,11 +77,13 @@ test.each(["schema", "dependencies", "publication"])(
 			expect(server.services.tracker.draining).toBe(true);
 			await Bun.sleep(5);
 			expect(stopRedis).not.toHaveBeenCalled();
+			expect(stopPublicationDatabase).not.toHaveBeenCalled();
 			release.resolve();
 			await expect(start).rejects.toThrow("Startup interrupted");
 			await stop;
 			expect(listen).not.toHaveBeenCalled();
 			expect(stopRedis).toHaveBeenCalledTimes(1);
+			expect(stopPublicationDatabase).toHaveBeenCalledTimes(1);
 			if (phase === "schema") expect(connect).not.toHaveBeenCalled();
 			if (phase !== "publication") expect(postgres).not.toHaveBeenCalled();
 			await expect(server.start()).rejects.toThrow("Startup interrupted");
@@ -92,6 +97,7 @@ test.each(["schema", "dependencies", "publication"])(
 				pong,
 				publish,
 				stopRedis,
+				stopPublicationDatabase,
 				listen,
 			])
 				mock.mockRestore();

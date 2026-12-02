@@ -1,6 +1,6 @@
 import { t } from "elysia";
 import type { TSchema } from "typebox";
-import { Assert } from "typebox/value";
+import { Compile } from "typebox/compile";
 
 export const webhookEvents = [
 	"license.created",
@@ -320,8 +320,11 @@ export const publishedEventSchema = t.Union([
 	eventContracts["validation.failed"].published,
 ]);
 
+const envelopeValidator = Compile(eventEnvelopeSchema);
+
 /** Never trust persisted JSON merely because its database column has a TS type. */
 export function readEventEnvelope(value: unknown) {
-	Assert(eventEnvelopeSchema, value);
+	if (!envelopeValidator.Check(value))
+		throw new Error("Invalid event envelope");
 	return value;
 }
