@@ -10,11 +10,16 @@ import type { Config } from "./config/Config";
 const activityBatchSize = 250;
 const activityBatchesPerTick = 4;
 
-type BackgroundPass = {
-	inFlight?: Promise<void>;
-	nextAttemptAt: number;
-	failures: number;
-};
+class BackgroundPass {
+	readonly active = new Set<Promise<void>>();
+	nextAttemptAt = 0;
+	failures = 0;
+	async drain() {
+		const results = await Promise.allSettled(this.active);
+		for (const result of results)
+			if (result.status === "rejected") throw result.reason;
+	}
+}
 
 class StartupInterrupted extends Error {
 	constructor() {
@@ -37,23 +42,11 @@ export class ServerLifecycle {
 	readonly app;
 	private cron?: Bun.CronJob;
 	private dispatchTimer?: ReturnType<typeof setInterval>;
-	private readonly publication: BackgroundPass = {
-		nextAttemptAt: 0,
-		failures: 0,
-	};
-	private readonly retention: BackgroundPass = {
-		nextAttemptAt: 0,
-		failures: 0,
-	};
-	private readonly delivery: BackgroundPass = { nextAttemptAt: 0, failures: 0 };
-	private readonly observations: BackgroundPass = {
-		nextAttemptAt: 0,
-		failures: 0,
-	};
-	private readonly webhookObservations: BackgroundPass = {
-		nextAttemptAt: 0,
-		failures: 0,
-	};
+	private readonly publication = new BackgroundPass();
+	private readonly retention = new BackgroundPass();
+	private readonly delivery = new BackgroundPass();
+	private readonly observations = new BackgroundPass();
+	private readonly webhookObservations = new BackgroundPass();
 	private maintenancePass?: Promise<void>;
 	private closing?: Promise<void>;
 	private boot?: Promise<void>;
@@ -192,9 +185,14 @@ export class ServerLifecycle {
 					return removed;
 				}),
 			);
-		this.background("delivery", this.delivery, () =>
-			this.services.dispatcher.runOnce(),
-		);
+		if (this.services.dispatcher.canStartPass)
+			this.background(
+				"delivery",
+				this.delivery,
+				() => this.services.dispatcher.runOnce(),
+				0,
+				this.services.dispatcher.concurrency,
+			);
 		this.background(
 			"observability",
 			this.observations,
@@ -224,13 +222,21 @@ export class ServerLifecycle {
 		state: BackgroundPass,
 		work: () => Promise<unknown>,
 		intervalMs = 0,
+		maxActive = 1,
 	) {
-		if (state.inFlight || performance.now() < state.nextAttemptAt) return;
-		state.inFlight = (async () => {
+		if (
+			state.active.size >= maxActive ||
+			performance.now() < state.nextAttemptAt
+		)
+			return;
+		const failuresAtStart = state.failures;
+		const pass = (async () => {
 			try {
 				await Promise.resolve();
 				if (this.services.tracker.draining) return;
 				await work();
+				// Another pass may have entered backoff while this one was running.
+				if (state.failures !== failuresAtStart) return;
 				if (state.failures)
 					this.services.logger.write("info", "background.recovered", { phase });
 				state.failures = 0;
@@ -246,12 +252,11 @@ export class ServerLifecycle {
 					cause: Logger.cause(error),
 				});
 				throw error;
-			} finally {
-				state.inFlight = undefined;
 			}
-		})();
+		})().finally(() => state.active.delete(pass));
+		state.active.add(pass);
 		// The scheduler logs and retries, but a drain joining this pass must see its failure.
-		void state.inFlight.catch(() => {});
+		void pass.catch(() => {});
 	}
 	stop() {
 		if (!this.closing) {
@@ -297,11 +302,11 @@ export class ServerLifecycle {
 			),
 			attempt("streams", () => service.activity.drain()),
 			attempt("delivery", () => service.dispatcher.drain()),
-			attempt("publication", () => this.publication.inFlight),
-			attempt("retention", () => this.retention.inFlight),
-			attempt("dispatch", () => this.delivery.inFlight),
-			attempt("observation", () => this.observations.inFlight),
-			attempt("webhook_observation", () => this.webhookObservations.inFlight),
+			attempt("publication", () => this.publication.drain()),
+			attempt("retention", () => this.retention.drain()),
+			attempt("dispatch", () => this.delivery.drain()),
+			attempt("observation", () => this.observations.drain()),
+			attempt("webhook_observation", () => this.webhookObservations.drain()),
 			attempt("maintenance", () => this.maintenancePass),
 		]);
 		const drained = await this.until(graceful, graceUntil);

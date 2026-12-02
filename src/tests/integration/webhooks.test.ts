@@ -867,6 +867,59 @@ test("bad secrets and slow endpoints do not block healthy endpoint progress", as
 	}
 });
 
+test("later ticks deliver beyond the first pass budget while a receiver is stalled", async () => {
+	const slow = await endpoint();
+	const healthy = await endpoint();
+	for (let i = 0; i < 12; i++) await event();
+	const worker = dispatcher();
+	const release = Promise.withResolvers<void>();
+	let stalled = 0;
+	const sent = spyOn(WebhookTransport.prototype, "send").mockImplementation(
+		async (_url, _body, headers) => {
+			const [row] = await context.database.orm
+				.select({ webhookId: deliveries.webhookId })
+				.from(deliveries)
+				.where(eq(deliveries.id, headers["X-Keyzori-Delivery-Id"] ?? ""));
+			if (row?.webhookId === slow.data.id) {
+				stalled++;
+				await release.promise;
+			}
+			return { status: 204, retryAfter: null };
+		},
+	);
+	const first = worker.runOnce();
+	try {
+		const succeeded = () =>
+			context.database.orm
+				.select({ id: deliveries.id })
+				.from(deliveries)
+				.where(
+					and(
+						eq(deliveries.webhookId, healthy.data.id),
+						eq(deliveries.state, "succeeded"),
+					),
+				);
+		const deadline = Date.now() + 5000;
+		while ((await succeeded()).length < 9 && Date.now() < deadline)
+			await Bun.sleep(10);
+		expect(await succeeded()).toHaveLength(9);
+		expect(stalled).toBe(1);
+		await Promise.race([
+			worker.runOnce(),
+			Bun.sleep(3000).then(() => {
+				throw new Error("The next tick waited for the stalled receiver");
+			}),
+		]);
+		expect(await succeeded()).toHaveLength(12);
+		expect(stalled).toBe(1);
+	} finally {
+		worker.stop();
+		release.resolve();
+		await first;
+		sent.mockRestore();
+	}
+}, 10000);
+
 test("a full endpoint backlog stays bounded and does not consume its event cursor", async () => {
 	const { hook, claim } = await queuedClaim();
 	await context.database.orm

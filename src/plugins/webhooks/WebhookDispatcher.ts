@@ -57,7 +57,10 @@ type Outcome = {
 /** Bounded at-least-once delivery: a receiver may have processed any interrupted send. */
 export class WebhookDispatcher {
 	private readonly shutdown = new AbortController();
-	private running?: Promise<void>;
+	readonly concurrency = 10;
+	private readonly activeEndpoints = new Set<string>();
+	private readonly running = new Set<Promise<void>>();
+	private discovering = false;
 	private readonly authority;
 	private readonly secrets;
 	private readonly transport;
@@ -80,26 +83,35 @@ export class WebhookDispatcher {
 			privateDestinations,
 		);
 	}
-	runOnce(limit = 10): Promise<void> {
+	get canStartPass() {
+		return (
+			!this.shutdown.signal.aborted &&
+			!this.discovering &&
+			this.activeEndpoints.size < this.concurrency
+		);
+	}
+	runOnce(limit = this.concurrency): Promise<void> {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
 			throw new RangeError("Webhook batch limit must be between 1 and 100");
 		if (this.shutdown.signal.aborted) return Promise.resolve();
-		if (this.running) return this.running;
-		this.running = this.dispatch(limit).finally(() => {
-			this.running = undefined;
-		});
-		return this.running;
+		if (!this.canStartPass) return this.drain();
+		this.discovering = true;
+		const pass = this.dispatch(limit).finally(() => this.running.delete(pass));
+		this.running.add(pass);
+		return pass;
 	}
 	stop() {
 		this.shutdown.abort(new Error("Webhook dispatcher stopped"));
 	}
 	async drain() {
-		await this.running;
+		const results = await Promise.allSettled(this.running);
+		for (const result of results)
+			if (result.status === "rejected") throw result.reason;
 	}
 
-	private async dispatch(limit: number) {
+	private async discover() {
 		if (!this.authority) throw new HttpError("SERVICE_UNAVAILABLE");
-		const endpoints = await this.database.transaction(async (tx) => {
+		return this.database.transaction(async (tx) => {
 			const [checkpoint] = await tx
 				.select({ sequence: eventState.sequence })
 				.from(eventState)
@@ -130,6 +142,11 @@ export class WebhookDispatcher {
 					asc(webhooks.id),
 				)
 				.limit(101);
+		});
+	}
+	private async dispatch(limit: number) {
+		const endpoints = await this.discover().finally(() => {
+			this.discovering = false;
 		});
 		if (endpoints.length > 100) throw new HttpError("SERVICE_UNAVAILABLE");
 		let remaining = limit;
@@ -231,16 +248,36 @@ export class WebhookDispatcher {
 			return candidate?.id;
 		});
 	}
-	private async parallel<T>(items: T[], work: (item: T) => Promise<void>) {
-		const pending = items;
+	private async parallel<T extends { endpoint: { id: string } }>(
+		pending: T[],
+		work: (item: T) => Promise<void>,
+	) {
 		await Promise.all(
-			Array.from({ length: Math.min(10, items.length) }, async () => {
-				while (!this.shutdown.signal.aborted) {
-					const item = pending.shift();
-					if (item === undefined) return;
-					await work(item);
-				}
-			}),
+			Array.from(
+				{
+					length: Math.min(
+						this.concurrency - this.activeEndpoints.size,
+						pending.length,
+					),
+				},
+				async () => {
+					while (
+						!this.shutdown.signal.aborted &&
+						this.activeEndpoints.size < this.concurrency
+					) {
+						const item = pending.shift();
+						if (item === undefined) return;
+						const id = item.endpoint.id;
+						if (this.activeEndpoints.has(id)) continue;
+						this.activeEndpoints.add(id);
+						try {
+							await work(item);
+						} finally {
+							this.activeEndpoints.delete(id);
+						}
+					}
+				},
+			),
 		);
 	}
 	private endpointError(id: string, version: number, error: string) {
