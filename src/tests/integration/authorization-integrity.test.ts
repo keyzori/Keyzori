@@ -32,7 +32,7 @@ async function scoped(scopes: $Scope[], groupIds: string[]) {
 	};
 }
 
-test("validation exposes registrations and metadata but excludes all administrative notes", async () => {
+test("validation keeps registration lists and administrative notes private", async () => {
 	const group = await context.groups.create(
 		{ name: "Group", notes: "GROUP PRIVATE", metadata: { group: true } },
 		context.operation(),
@@ -60,6 +60,16 @@ test("validation exposes registrations and metadata but excludes all administrat
 		context.operation(),
 		"ip",
 	);
+	await context.groups.enable({ ids: [group.data.id] }, context.operation());
+	await context.users.enable({ ids: [user.data.id] }, context.operation());
+	await context.licenses.enable({ ids: [key.data.id] }, context.operation());
+	const accepted = await context.validation.validate(
+		{ license: key.credential, hardwareId: "device-public" },
+		context.operation(),
+	);
+	expect(accepted.data.valid).toBe(true);
+	expect(accepted.data.license).not.toHaveProperty("hardwareIds");
+	expect(accepted.data.license).not.toHaveProperty("registeredIps");
 	await context.licenses.disable(
 		{ ids: [key.data.id], reason: "Account review" },
 		context.operation(),
@@ -72,9 +82,10 @@ test("validation exposes registrations and metadata but excludes all administrat
 	expect(result.data.reason).toBe("Account review");
 	expect(result.data.license).toMatchObject({
 		metadata: { key: true },
-		hardwareIds: ["device-public"],
-		registeredIps: ["127.0.0.1"],
 	});
+	expect(result.data.license).not.toHaveProperty("hardwareIds");
+	expect(result.data.license).not.toHaveProperty("registeredIps");
+	expect(result.data.license).not.toHaveProperty("allowedIps");
 	const serialized = JSON.stringify(result);
 	for (const secretNote of ["GROUP PRIVATE", "USER PRIVATE", "KEY PRIVATE"])
 		expect(serialized).not.toContain(secretNote);
@@ -91,6 +102,8 @@ test("validation exposes registrations and metadata but excludes all administrat
 	);
 	expect(administrative.data).toMatchObject({
 		notes: "KEY PRIVATE",
+		hardwareIds: ["device-public"],
+		registeredIps: ["127.0.0.1"],
 		group: { notes: "GROUP PRIVATE" },
 		user: { notes: "USER PRIVATE" },
 	});

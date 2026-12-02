@@ -157,7 +157,14 @@ export const webhookModel = {
 		{ additionalProperties: false },
 	),
 	bulkResponse: t.Object(
-		{ data: t.Array(resource) },
+		{
+			data: t.Array(
+				t.Union([
+					resource,
+					t.Object({ id: httpModel.id }, { additionalProperties: false }),
+				]),
+			),
+		},
 		{ additionalProperties: false },
 	),
 	rotatedResponse: t.Object(

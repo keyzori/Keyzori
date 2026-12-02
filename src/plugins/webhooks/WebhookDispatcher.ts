@@ -134,87 +134,76 @@ export class WebhookDispatcher {
 		if (endpoints.length > 100) throw new HttpError("SERVICE_UNAVAILABLE");
 		let remaining = limit;
 		let sharedFailure = false;
-		type Endpoint = (typeof endpoints)[number];
-		let round = endpoints;
-		let first = true;
-		do {
-			const again: Endpoint[] = [];
-			await this.parallel(round, async (endpoint) => {
-				const { id, version } = endpoint;
-				let failure: string | undefined;
-				try {
-					// A healthy, caught-up endpoint takes no per-endpoint locks.
-					if (
-						endpoint.deferred &&
-						endpoint.lastError === "dispatch_unavailable"
-					)
-						return;
-					let inserted: string | undefined;
-					if (
-						first &&
-						!endpoint.deferred &&
-						(endpoint.behind || endpoint.reviewOwner || endpoint.lastError)
-					) {
-						try {
-							inserted = await this.enqueue(id);
-						} catch (error) {
-							failure =
-								error instanceof StoredEventError
-									? "stored_event_inconsistent"
-									: "enqueue_unavailable";
-						}
-					}
-					// A malformed newer event cannot strand already-validated queued work.
-					if (remaining > 0 && !this.shutdown.signal.aborted) {
-						const candidate = first
-							? (endpoint.due ?? inserted)
-							: await this.nextDue(id);
-						if (candidate && remaining > 0) {
-							remaining--;
-							const claim = await this.claim(candidate, id);
-							if (claim) {
-								await this.send(claim);
-								again.push(endpoint);
-							} else remaining++;
-						}
-					}
-					if (first && endpoint.failures && !endpoint.deferred && !failure)
-						await this.database.transaction((tx) =>
-							tx
-								.update(webhooks)
-								.set({
-									dispatchFailures: 0,
-									dispatchRetryAt: null,
-									lastError: sql`case when ${webhooks.lastError} = 'backlog_full' then 'backlog_full' else null end`,
-								})
-								.where(
-									and(
-										eq(webhooks.id, id),
-										eq(webhooks.version, version),
-										eq(webhooks.dispatchFailures, endpoint.failures),
-										lte(webhooks.dispatchRetryAt, sql`clock_timestamp()`),
-									),
-								),
-						);
-				} catch {
-					failure = "dispatch_unavailable";
-				}
-				if (failure) {
+		const pending = endpoints.map((endpoint) => ({ endpoint, first: true }));
+		await this.parallel(pending, async ({ endpoint, first }) => {
+			if (sharedFailure) return;
+			let sent = false;
+			const { id, version } = endpoint;
+			let failure: string | undefined;
+			try {
+				// A healthy, caught-up endpoint takes no per-endpoint locks.
+				if (endpoint.deferred && endpoint.lastError === "dispatch_unavailable")
+					return;
+				let inserted: string | undefined;
+				if (
+					first &&
+					!endpoint.deferred &&
+					(endpoint.behind || endpoint.reviewOwner || endpoint.lastError)
+				) {
 					try {
-						await this.endpointError(id, version, failure);
-					} catch {
-						sharedFailure = true;
+						inserted = await this.enqueue(id);
+					} catch (error) {
+						failure =
+							error instanceof StoredEventError
+								? "stored_event_inconsistent"
+								: "enqueue_unavailable";
 					}
 				}
-			});
-			first = false;
-			round = again;
-		} while (
-			remaining > 0 &&
-			round.length &&
-			!sharedFailure &&
-			!this.shutdown.signal.aborted
-		);
+				// A malformed newer event cannot strand already-validated queued work.
+				if (remaining > 0 && !this.shutdown.signal.aborted) {
+					const candidate = first
+						? (endpoint.due ?? inserted)
+						: await this.nextDue(id);
+					if (candidate && remaining > 0) {
+						remaining--;
+						const claim = await this.claim(candidate, id);
+						if (claim) {
+							await this.send(claim);
+							sent = true;
+						} else remaining++;
+					}
+				}
+				if (first && endpoint.failures && !endpoint.deferred && !failure)
+					await this.database.transaction((tx) =>
+						tx
+							.update(webhooks)
+							.set({
+								dispatchFailures: 0,
+								dispatchRetryAt: null,
+								lastError: sql`case when ${webhooks.lastError} = 'backlog_full' then 'backlog_full' else null end`,
+							})
+							.where(
+								and(
+									eq(webhooks.id, id),
+									eq(webhooks.version, version),
+									eq(webhooks.dispatchFailures, endpoint.failures),
+									lte(webhooks.dispatchRetryAt, sql`clock_timestamp()`),
+								),
+							),
+					);
+			} catch {
+				failure = "dispatch_unavailable";
+			}
+			if (failure) {
+				try {
+					await this.endpointError(id, version, failure);
+				} catch {
+					sharedFailure = true;
+				}
+			}
+			if (sent && remaining > 0 && !sharedFailure)
+				pending.push({ endpoint, first: false });
+		});
 		if (sharedFailure) throw new HttpError("SERVICE_UNAVAILABLE");
 	}
 	private due() {
@@ -243,7 +232,7 @@ export class WebhookDispatcher {
 		});
 	}
 	private async parallel<T>(items: T[], work: (item: T) => Promise<void>) {
-		const pending = [...items];
+		const pending = items;
 		await Promise.all(
 			Array.from({ length: Math.min(10, items.length) }, async () => {
 				while (!this.shutdown.signal.aborted) {
@@ -740,8 +729,20 @@ export class WebhookDispatcher {
 			};
 		} finally {
 			clearInterval(timer);
-			await checking;
 		}
+		if (
+			typeof outcome.status === "number" &&
+			outcome.status >= 200 &&
+			outcome.status < 300
+		) {
+			try {
+				await this.settle(claim, outcome);
+			} finally {
+				await checking;
+			}
+			return;
+		}
+		await checking;
 		if (interruption === "lost" || interruption === "expired") return;
 		if (
 			interruption === "authority_revoked" ||

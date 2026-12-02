@@ -14,6 +14,8 @@ import type { $Settings, $SettingsChanges } from "../../types/settings";
 import type { $Principal } from "../../types/auth";
 import type { $RequestContext } from "../../types/http";
 
+const storedSettings = new TypeBoxValidator(settingsModel.value);
+
 export class SettingsService {
 	constructor(
 		private readonly database: Database,
@@ -28,11 +30,7 @@ export class SettingsService {
 				deadlineAt,
 			);
 		const [row] = await tx.select().from(settings).where(eq(settings.id, 1));
-		if (
-			row &&
-			(row.version !== 1 ||
-				!new TypeBoxValidator(settingsModel.value).Check(row.value))
-		)
+		if (row && (row.version !== 1 || !storedSettings.Check(row.value)))
 			throw new Error(
 				"Stored settings schema is invalid; restore or repair explicitly",
 			);

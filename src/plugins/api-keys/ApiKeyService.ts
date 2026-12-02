@@ -127,7 +127,7 @@ export class ApiKeyService {
 			operation,
 			"api-key.update",
 			input,
-			async (tx, now) => {
+			async (tx) => {
 				const rows = await this.lock(tx, ids);
 				const grants = await this.grants(tx, ids);
 				const liveGroups = new Set<string>();
@@ -201,7 +201,7 @@ export class ApiKeyService {
 							...(authorityChanged
 								? { grantGeneration: sql`${apiKeys.grantGeneration} + 1` }
 								: {}),
-							updatedAt: now,
+							updatedAt: sql`clock_timestamp()`,
 							updatedBy: "root",
 						})
 						.where(eq(apiKeys.id, row.id));
@@ -251,7 +251,7 @@ export class ApiKeyService {
 			operation,
 			`api-key.${enabled ? "enable" : "disable"}`,
 			input,
-			async (tx, now) => {
+			async (tx) => {
 				for (const row of await this.lock(tx, ids)) {
 					if (row.enabled === enabled) continue;
 					await tx
@@ -259,7 +259,7 @@ export class ApiKeyService {
 						.set({
 							enabled,
 							grantGeneration: sql`${apiKeys.grantGeneration} + 1`,
-							updatedAt: now,
+							updatedAt: sql`clock_timestamp()`,
 							updatedBy: "root",
 						})
 						.where(eq(apiKeys.id, row.id));
@@ -312,7 +312,7 @@ export class ApiKeyService {
 			operation,
 			"api-key.rotate",
 			input,
-			async (tx, now) => {
+			async (tx) => {
 				const data = [];
 				for (const row of await this.lock(tx, ids)) {
 					let generated = this.keys.api(row.id);
@@ -330,7 +330,7 @@ export class ApiKeyService {
 						.set({
 							secretHash: this.hashes.hash(generated.secret),
 							grantGeneration: sql`${apiKeys.grantGeneration} + 1`,
-							updatedAt: now,
+							updatedAt: sql`clock_timestamp()`,
 							updatedBy: "root",
 						})
 						.where(eq(apiKeys.id, row.id));

@@ -731,6 +731,31 @@ test("a send-marker persistence failure rolls back the budget and never reaches 
 	}
 });
 
+test("a definitive receiver acknowledgement survives dispatcher shutdown", async () => {
+	const { claim } = await queuedClaim();
+	const worker = dispatcher();
+	const sent = spyOn(WebhookTransport.prototype, "send").mockImplementation(
+		async () => {
+			worker.stop();
+			return { status: 204, retryAfter: null };
+		},
+	);
+	try {
+		await probe(worker).send(claim);
+		const [stored] = await context.database.orm
+			.select()
+			.from(deliveries)
+			.where(eq(deliveries.id, claim.id));
+		expect(stored).toMatchObject({
+			state: "succeeded",
+			status: 204,
+			error: null,
+		});
+	} finally {
+		sent.mockRestore();
+	}
+});
+
 test("late network completion is fenced after lease reclamation", async () => {
 	const { worker, claim } = await queuedClaim();
 	const entered = Promise.withResolvers<void>();
@@ -784,8 +809,10 @@ test("bad secrets and slow endpoints do not block healthy endpoint progress", as
 		.set({ secretCiphertext: "broken" })
 		.where(eq(webhooks.id, corrupt.data.id));
 	await event();
+	await event();
 	const release = Promise.withResolvers<void>();
 	const healthySent = Promise.withResolvers<void>();
+	let healthyCount = 0;
 	const slowEntered = Promise.withResolvers<void>();
 	const sent = spyOn(WebhookTransport.prototype, "send").mockImplementation(
 		async (_url, _body, headers) => {
@@ -797,11 +824,12 @@ test("bad secrets and slow endpoints do not block healthy endpoint progress", as
 				slowEntered.resolve();
 				await release.promise;
 			}
-			if (row?.webhookId === healthy.data.id) healthySent.resolve();
+			if (row?.webhookId === healthy.data.id && ++healthyCount === 2)
+				healthySent.resolve();
 			return { status: 204, retryAfter: null };
 		},
 	);
-	const running = dispatcher().runOnce();
+	const running = dispatcher().runOnce(3);
 	const outcome = running.then(
 		() => undefined,
 		(error: unknown) => error,
@@ -813,7 +841,7 @@ test("bad secrets and slow endpoints do not block healthy endpoint progress", as
 				throw new Error("Healthy endpoint stalled behind another endpoint");
 			}),
 		]);
-		expect(sent).toHaveBeenCalledTimes(2);
+		expect(sent).toHaveBeenCalledTimes(3);
 		release.resolve();
 		expect(await outcome).toBeUndefined();
 		const [paused] = await context.database.orm
@@ -829,8 +857,7 @@ test("bad secrets and slow endpoints do not block healthy endpoint progress", as
 			.select()
 			.from(deliveries)
 			.where(eq(deliveries.state, "succeeded"));
-		expect(successful).toHaveLength(2);
-		await event();
+		expect(successful).toHaveLength(3);
 		await dispatcher().runOnce();
 		expect(sent).toHaveBeenCalledTimes(4);
 	} finally {
@@ -1266,8 +1293,11 @@ test("rebinding after API key rotation fences the previous generation in either 
 			{ ids: [owned.hook.data.id], changes: { events: ["*"] } },
 			context.operation(),
 		);
-		expect(wildcard.data[0]?.events).toContain("license.created");
-		expect(wildcard.data[0]?.events).not.toContain("webhook.created");
+		const updated = wildcard.data[0];
+		if (!updated || !("events" in updated))
+			throw new Error("Missing webhook events");
+		expect(updated.events).toContain("license.created");
+		expect(updated.events).not.toContain("webhook.created");
 	}
 });
 
@@ -1402,6 +1432,42 @@ async function ownedEndpoint() {
 	await service.enable({ ids: [hook.data.id] }, operation());
 	return { groupId, key, hook, operation };
 }
+
+test("webhook mutations return only IDs after a read grant is removed", async () => {
+	const owned = await ownedEndpoint();
+	const input = {
+		ids: [owned.hook.data.id],
+		changes: { url: "https://receiver.example/private-callback" },
+	};
+	const historical = owned.operation();
+	expect((await service.update(input, historical)).data[0]).toMatchObject({
+		url: input.changes.url,
+	});
+	await context.apiKeys.update(
+		{
+			ids: [owned.key.data.id],
+			changes: {
+				scopes: [
+					"webhooks:update",
+					"webhooks:disable",
+					"events:read",
+					"licenses:read",
+				],
+			},
+		},
+		context.operation(),
+	);
+	const minimal = { data: [{ id: owned.hook.data.id }] };
+	await expect(service.update(input, historical)).rejects.toMatchObject({
+		result: minimal,
+	});
+	expect(await service.update(input, owned.operation())).toEqual(minimal);
+	const disable = owned.operation();
+	expect(await service.disable({ ids: input.ids }, disable)).toEqual(minimal);
+	await expect(
+		service.disable({ ids: input.ids }, disable),
+	).rejects.toMatchObject({ result: minimal });
+});
 
 test("manual replay rechecks exact ownership, current groups, event permissions and owner activity", async () => {
 	const owned = await ownedEndpoint();

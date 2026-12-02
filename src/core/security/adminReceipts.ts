@@ -155,7 +155,9 @@ export function checkAdminResult(
 	const required =
 		operation === "license.create"
 			? "licenses:read"
-			: operation.startsWith("group.") || operation.startsWith("user.")
+			: operation.startsWith("group.") ||
+				  operation.startsWith("user.") ||
+				  operation.startsWith("webhook.")
 				? contract.richScope
 				: undefined;
 	if (!required || principal.scopes.includes(required)) return;

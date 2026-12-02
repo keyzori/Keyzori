@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+* Licence validation omits registered hardware IDs, registered IPs and allowed IP rules. Authorised licence detail reads still include these fields.
+* Webhook updates and enable or disable commands return ID-only acknowledgements for callers without `webhooks:read`, including on replay.
+* Bulk licence updates accept up to 256 requested licence-meter pairs, counting both upserts and removals across the selected licences.
+
 ## [3.0.0-beta.2](https://github.com/keyzori/Keyzori/compare/v3.0.0-beta.1...v3.0.0-beta.2) (2026-11-18)
 
 

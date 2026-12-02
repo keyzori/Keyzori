@@ -317,3 +317,28 @@ test("create and rotate regenerate only credential collisions without replacing 
 			.where(eq(licenses.id, first.data.id)),
 	).toHaveLength(1);
 });
+
+test("bulk updates reject more than 256 requested licence-meter pairs before writing", async () => {
+	const issued = await Promise.all(
+		Array.from({ length: 3 }, () =>
+			context.licenses.create({}, context.operation()),
+		),
+	);
+	const ids = issued.map(({ data }) => data.id);
+	const upsert = Array.from({ length: 86 }, (_, index) => ({
+		name: `new-${index}`,
+	}));
+	await expect(
+		context.licenses.update(
+			{ ids, changes: { meters: { upsert } } },
+			context.operation(),
+		),
+	).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+	for (const id of ids) {
+		const rows = await context.database.orm
+			.select()
+			.from(meters)
+			.where(eq(meters.licenseId, id));
+		expect(rows).toEqual([]);
+	}
+});

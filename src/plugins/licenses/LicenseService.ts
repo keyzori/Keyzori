@@ -266,6 +266,16 @@ export class LicenseService {
 						? { allowedIps: await this.ip.canonicalRules(tx, allowedIps) }
 						: {}),
 				};
+				if (
+					definitions &&
+					locked.length *
+						((definitions.upsert?.length ?? 0) +
+							(definitions.remove?.length ?? 0)) >
+						256
+				)
+					throw new HttpError("INVALID_REQUEST", {
+						meters: "A bulk update may address at most 256 licence-meter pairs",
+					});
 				const expiry = expiresAt == null ? expiresAt : writeInstant(expiresAt);
 				for (const row of locked) {
 					const before = this.fields(row);

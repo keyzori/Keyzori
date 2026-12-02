@@ -276,7 +276,10 @@ export class WebhookService {
 					);
 					data.push(this.public(updated));
 				}
-				return { data };
+				return principal.kind === "api" &&
+					!principal.scopes.includes("webhooks:read")
+					? { data: data.map(({ id }) => ({ id })) }
+					: { data };
 			},
 			{
 				authorize: async (tx) => {
@@ -388,7 +391,10 @@ export class WebhookService {
 					);
 					data.push(this.public(updated));
 				}
-				return { data };
+				return principal.kind === "api" &&
+					!principal.scopes.includes("webhooks:read")
+					? { data: data.map(({ id }) => ({ id })) }
+					: { data };
 			},
 			{
 				authorize: async (tx) => {
