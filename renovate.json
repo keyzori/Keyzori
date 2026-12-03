@@ -27,7 +27,7 @@
 	"customManagers": [
 		{
 			"customType": "regex",
-			"managerFilePatterns": ["src/scripts/test-services.ts"],
+			"managerFilePatterns": ["src/apps/server/scripts/test-services.ts"],
 			"matchStrings": [
 				"\"(?<depName>postgres|redis):(?<currentValue>[0-9]+\\.[0-9]+(?:\\.[0-9]+)?)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\""
 			],
@@ -36,7 +36,7 @@
 		},
 		{
 			"customType": "regex",
-			"managerFilePatterns": ["src/tests/fixtures/RuntimeWebhookFixture.ts"],
+			"managerFilePatterns": ["src/apps/server/tests/fixtures/RuntimeWebhookFixture.ts"],
 			"matchStrings": [
 				"\"(?<depName>oven/bun):(?<currentValue>[^\"@]+)@(?<currentDigest>sha256:[a-f0-9]{64})\""
 			],

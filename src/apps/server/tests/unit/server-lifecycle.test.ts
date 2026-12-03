@@ -337,7 +337,7 @@ test("prepare-restore refuses runtime-only credentials before touching either da
 		[
 			process.execPath,
 			"--no-env-file",
-			"src/main.ts",
+			"src/apps/server/main.ts",
 			"prepare-restore",
 			"--confirm-restored-database",
 		],

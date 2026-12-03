@@ -56,7 +56,7 @@ jobs:
           KZ_MIGRATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bun .github/scripts/migration-prefix.ts
       - run: bun install --frozen-lockfile
-      - run: bun run test src/tests/integration/database.test.ts src/tests/integration/migration-compatibility.test.ts
+      - run: bun run test src/apps/server/tests/integration/database.test.ts src/apps/server/tests/integration/migration-compatibility.test.ts
 
   verify:
     name: Linux checks (${{ matrix.target }})
@@ -83,7 +83,7 @@ jobs:
       - run: bun run smoke:source
       - name: Build and identify the exact smoke image
         run: |
-          docker build --load --provenance=false --sbom=false -f src/Dockerfile -t keyzori-server:test .
+          docker build --load --provenance=false --sbom=false -f src/apps/server/Dockerfile -t keyzori-server:test .
           echo "KZ_SMOKE_IMAGE_ID=$(docker image inspect --format '{{.Id}}' keyzori-server:test)" >> "$GITHUB_ENV"
       - run: bun run smoke:container
       - run: bun run smoke:compose

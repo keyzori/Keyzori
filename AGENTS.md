@@ -4,7 +4,9 @@ Keyzori is an internal licence-key management API for developers. It uses Bun, E
 
 ## Structure
 
-`src/main.ts` owns commands, `src/app.ts` composes HTTP/WebSocket routes, `src/core/` owns infrastructure, and `src/plugins/` keeps feature routes, models and services together. Shared types live in `src/types/`. Tests live in `src/tests/{unit,http,integration}` with disposable fixtures in `src/tests/fixtures/`. Drizzle schema and immutable SQL migrations live in `src/core/database/`. Tooling lives in `src/scripts/`; generated API reference output goes to `dist/server/`.
+The server lives in `src/apps/server/`. Within that directory, `main.ts` owns commands, `app.ts` composes HTTP/WebSocket routes, `core/` owns infrastructure, and `plugins/` keeps feature routes, models and services together. Server types live in `types/`. Tests live in `tests/{unit,http,integration}` with disposable fixtures in `tests/fixtures/`. Drizzle schema and immutable SQL migrations live in `core/database/`. Tooling lives in `scripts/` and writes the generated API reference to `dist/server/` at the repository root.
+
+`src/apps/sdk/` is for the TypeScript SDK. `src/apps/dashboard/` is reserved for future work. Code shared across apps belongs in `src/packages/`.
 
 ## Commands
 

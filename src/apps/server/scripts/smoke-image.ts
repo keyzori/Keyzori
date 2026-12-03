@@ -17,7 +17,7 @@ export async function smokeImage(signal: AbortSignal) {
 					"--provenance=false",
 					"--sbom=false",
 					"-f",
-					"src/Dockerfile",
+					"src/apps/server/Dockerfile",
 					".",
 				],
 				{ signal, timeoutMs: 300000 },

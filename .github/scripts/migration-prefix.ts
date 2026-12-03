@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 
-const directory = "src/core/database/migrations";
+const directory = "src/apps/server/core/database/migrations";
+const previousDirectory = "src/core/database/migrations";
 function git(...args: string[]) {
 	const command = Bun.spawnSync(["git", ...args], { timeout: 15000 });
 	if (command.exitCode !== 0)
 		throw new Error(`Cannot read trusted Git history (${args[0]})`);
 	return command.stdout.toString().trimEnd();
 }
-function trees(revision: string) {
-	return git("ls-tree", "-z", `${revision}:${directory}`)
+function trees(revision: string, path: string) {
+	return git("ls-tree", "-z", `${revision}:${path}`)
 		.split("\0")
 		.filter(Boolean);
 }
@@ -44,7 +45,7 @@ if (import.meta.main) {
 				? git("rev-list", "--parents", "-1", "HEAD").split(" ")[1]
 				: git("merge-base", "HEAD", "refs/remotes/origin/main");
 	}
-	const candidate = trees("HEAD");
+	const candidate = trees("HEAD", directory);
 	assert.match(
 		JSON.parse(git("show", "HEAD:package.json")).version,
 		/^3\./,
@@ -56,7 +57,11 @@ if (import.meta.main) {
 		if (typeof manifest.version !== "string")
 			throw new Error("Invalid base manifest");
 		if (/^3\./.test(manifest.version)) {
-			accepted = trees(base);
+			// The accepted revision can predate the server directory move.
+			const baseDirectory = git("ls-tree", "-d", base, "--", directory)
+				? directory
+				: previousDirectory;
+			accepted = trees(base, baseDirectory);
 			assert.ok(accepted.length, "Trusted v3 base has no migration history");
 		} else {
 			assert.match(manifest.version, /^[012]\./, "Unknown migration baseline");

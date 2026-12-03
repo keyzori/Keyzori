@@ -203,7 +203,7 @@ try {
 	assert.equal(build.context, resolve("."));
 	assert.equal(
 		resolve(String(build.context), String(build.dockerfile)),
-		resolve("src/Dockerfile"),
+		resolve("src/apps/server/Dockerfile"),
 	);
 	assert.equal(sourceServer.build, undefined);
 	const services = object(config.services);

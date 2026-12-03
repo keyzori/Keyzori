@@ -10,7 +10,11 @@ test("the standalone app grants, denies and reports an outage with distinct exit
 	const client = new RuntimeContract(origin, http.master);
 	const check = (licence: string) =>
 		command(
-			[process.execPath, "--no-env-file", "src/examples/check-licence.mjs"],
+			[
+				process.execPath,
+				"--no-env-file",
+				"src/apps/server/examples/check-licence.mjs",
+			],
 			{
 				env: { ...Bun.env, KEYZORI_URL: origin.href, KEYZORI_LICENCE: licence },
 				timeoutMs: 8000,

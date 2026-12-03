@@ -39,7 +39,7 @@ test.each(["127.0.0.1", "127.0.0.2", "::1"])(
 		});
 		try {
 			const child = Bun.spawn(
-				[process.execPath, "src/main.ts", "healthcheck"],
+				[process.execPath, "src/apps/server/main.ts", "healthcheck"],
 				{
 					env: {
 						...Bun.env,
@@ -71,15 +71,18 @@ test("healthcheck command refuses HTTP redirects", async () => {
 				: new Response(null, { status: 200 }),
 	});
 	try {
-		const child = Bun.spawn([process.execPath, "src/main.ts", "healthcheck"], {
-			env: {
-				...Bun.env,
-				KZ_API_HOST: "127.0.0.1",
-				KZ_API_PORT: String(server.port),
+		const child = Bun.spawn(
+			[process.execPath, "src/apps/server/main.ts", "healthcheck"],
+			{
+				env: {
+					...Bun.env,
+					KZ_API_HOST: "127.0.0.1",
+					KZ_API_PORT: String(server.port),
+				},
+				stdout: "pipe",
+				stderr: "pipe",
 			},
-			stdout: "pipe",
-			stderr: "pipe",
-		});
+		);
 		expect(await child.exited).toBe(1);
 	} finally {
 		server.stop(true);

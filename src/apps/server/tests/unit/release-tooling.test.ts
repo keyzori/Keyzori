@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { imageProvenance } from "../../scripts/image-provenance";
-import { requirePrefix } from "../../../.github/scripts/migration-prefix";
+import { requirePrefix } from "../../../../../.github/scripts/migration-prefix";
 import {
 	manifest,
 	promote,
 	readCheckpoint,
 	recordCheckpoint,
-} from "../../../.github/scripts/release-images";
+} from "../../../../../.github/scripts/release-images";
 
 function object(value: unknown): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value))
