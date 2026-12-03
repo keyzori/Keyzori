@@ -13,6 +13,8 @@ on:
         type: string
 permissions:
   contents: read
+env:
+  IMAGE_SOURCE_PREDICATE: https://github.com/keyzori/Keyzori/attestations/image-source/v1
 jobs:
   plan:
     # GitHub requires push access even to read a draft release.
@@ -134,12 +136,19 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
           PUBLICATION_WORKFLOW_SHA: ${{ github.sha }}
         run: bun src/scripts/image-provenance.ts
-      - name: Attest the tested digest and explicit source commit
+      - name: Attest standard GitHub build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.tested.outputs.name }}
+          subject-digest: ${{ steps.tested.outputs.digest }}
+          push-to-registry: true
+      # A recovery dispatch can sign from main while building an earlier tagged commit.
+      - name: Attest the exact source commit and architecture
         uses: actions/attest@daf44fb950173508f38bd2406030372c1d1162b1 # v3.0.0
         with:
           subject-name: ${{ steps.tested.outputs.name }}
           subject-digest: ${{ steps.tested.outputs.digest }}
-          predicate-type: https://slsa.dev/provenance/v1
+          predicate-type: ${{ env.IMAGE_SOURCE_PREDICATE }}
           predicate-path: image.provenance.json
           push-to-registry: true
       - name: Attest the image inventory
@@ -231,7 +240,8 @@ jobs:
             digest="$(jq -er --arg arch "$arch" '.[$arch]' <<< "$TESTED_RECORD")"
             artifact="oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/server@$digest"
             trust=(--repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/docker.yml" --source-ref refs/heads/main --deny-self-hosted-runners)
-            gh attestation verify "$artifact" "${trust[@]}" --predicate-type https://slsa.dev/provenance/v1 --format json |
+            gh attestation verify "$artifact" "${trust[@]}" --predicate-type https://slsa.dev/provenance/v1 > /dev/null
+            gh attestation verify "$artifact" "${trust[@]}" --predicate-type "$IMAGE_SOURCE_PREDICATE" --format json |
               jq -e --arg sha "$SOURCE_SHA" --arg tag "$RELEASE_TAG" --arg arch "linux/$arch" --arg digest "$digest" \
                 'any(.[].verificationResult.statement.predicate.buildDefinition.externalParameters;
                   .source == $sha and .releaseTag == $tag and .platform == $arch and .imageDigest == $digest)' > /dev/null
