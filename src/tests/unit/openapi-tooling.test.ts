@@ -43,6 +43,23 @@ test("offline OpenAPI preserves registry authority, mandatory idempotency and ex
 		const parameters = Array.isArray(operation.parameters)
 			? operation.parameters.map(object)
 			: [];
+		const requiresClientVersion =
+			contract.access !== "public" &&
+			path !== "/health/diagnostics" &&
+			path !== "/metrics";
+		const clientVersion = parameters.find(
+			(parameter) => parameter.name === "X-Keyzori-Client-Version",
+		);
+		if (requiresClientVersion) {
+			expect(clientVersion).toMatchObject({
+				in: "header",
+				required: true,
+				schema: { type: "string", minLength: 5, maxLength: 64 },
+			});
+			expect(object(operation.responses)["426"]).toBeDefined();
+		} else {
+			expect(clientVersion).toBeUndefined();
+		}
 		if (contract.idempotency)
 			expect(
 				parameters.find((parameter) => parameter.name === "Idempotency-Key"),

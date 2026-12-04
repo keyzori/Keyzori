@@ -5,6 +5,7 @@ import {
 	type StagedSnapshot,
 } from "../../examples/stream-events";
 import { fixtureReady } from "./activity.fixture";
+import { version } from "../../version";
 
 function peer(
 	open: (socket: ServerWebSocket<{ n: number }>) => void,
@@ -17,6 +18,8 @@ function peer(
 		fetch(request, server) {
 			if (request.headers.get("authorization") !== "Bearer fixture")
 				return new Response(null, { status: 401 });
+			if (request.headers.get("x-keyzori-client-version") !== version)
+				return new Response(null, { status: 426 });
 			if (server.upgrade(request, { data: { n: ++connections } })) return;
 			return new Response(null, { status: 400 });
 		},

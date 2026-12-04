@@ -3,6 +3,7 @@ import { connect } from "node:net";
 import { t } from "elysia";
 import { Check } from "typebox/value";
 import { TestHttp } from "../fixtures/TestHttp";
+import { version } from "../../version";
 import { ActivityService } from "../../plugins/activity/ActivityService";
 import {
 	activityModel,
@@ -63,7 +64,12 @@ async function key(
 
 function client(
 	credential: string | null,
-	options: { url?: URL; headers?: Record<string, string>; query?: string } = {},
+	options: {
+		url?: URL;
+		headers?: Record<string, string>;
+		query?: string;
+		clientVersion?: string | null;
+	} = {},
 ) {
 	const url = new URL("/events/stream", options.url ?? context.app.server?.url);
 	url.protocol = "ws:";
@@ -71,6 +77,9 @@ function client(
 	const socket = new WebSocket(url, {
 		headers: {
 			...(credential ? { Authorization: `Bearer ${credential}` } : {}),
+			...(options.clientVersion === null
+				? {}
+				: { "X-Keyzori-Client-Version": options.clientVersion ?? version }),
 			...options.headers,
 		},
 	});
@@ -696,7 +705,7 @@ test("a paused real TCP WebSocket is closed on native backpressure with bounded 
 	try {
 		await new Promise<void>((resolve) => raw.once("connect", resolve));
 		raw.write(
-			`GET /events/stream HTTP/1.1\r\nHost: 127.0.0.1:${url.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${Buffer.alloc(16, 7).toString("base64")}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer ${issued.credential}\r\n\r\n`,
+			`GET /events/stream HTTP/1.1\r\nHost: 127.0.0.1:${url.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${Buffer.alloc(16, 7).toString("base64")}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer ${issued.credential}\r\nX-Keyzori-Client-Version: ${version}\r\n\r\n`,
 		);
 		await until(() => headers.includes("\r\n\r\n"));
 		expect(headers).toStartWith("HTTP/1.1 101");

@@ -4,6 +4,7 @@ import { expect, mock, spyOn, test } from "bun:test";
 import { createApp } from "../../app";
 import { ServerServices } from "../../core/ServerServices";
 import { Config } from "../../core/config/Config";
+import { version } from "../../version";
 import { KeyGenerator } from "../../core/security/KeyGenerator";
 import { SecretHasher } from "../../core/security/SecretHasher";
 import { settingsDefaults } from "../../plugins/settings/defaults";
@@ -212,6 +213,7 @@ test("POST /validate authenticates once, charges validateRequestsPerMinute once,
 				...(credential ? { authorization: `Bearer ${credential}` } : {}),
 				"content-type": "application/json",
 				"x-forwarded-for": forwardedFor,
+				"x-keyzori-client-version": version,
 			},
 			body: JSON.stringify({ license: "unknown" }),
 		});
@@ -239,6 +241,7 @@ test("POST /validate authenticates once, charges validateRequestsPerMinute once,
 			headers: {
 				authorization: `Bearer ${master}`,
 				"x-forwarded-for": "203.0.113.10",
+				"x-keyzori-client-version": version,
 			},
 		});
 		expect(adminOk.status).toBe(200);

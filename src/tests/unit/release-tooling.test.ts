@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import { imageProvenance } from "../../scripts/image-provenance";
 import { requirePrefix } from "../../../.github/scripts/migration-prefix";
@@ -238,4 +241,166 @@ test("publish notifies keyzori/sdk non-blockingly when RELEASE_TOKEN is configur
 		event_type: "server-release",
 		client_payload: { tag: "v3.0.0-beta.4" },
 	});
+
+	const publishStep = steps
+		.map(object)
+		.find((entry) => entry.name === "Publish the complete release");
+	if (!publishStep) throw new Error("Publish step missing");
+	const publishScript = object(publishStep.with).script;
+	if (typeof publishScript !== "string")
+		throw new Error("Publish script missing");
+	const updates: unknown[] = [];
+	const sha = "a".repeat(40);
+	await runInNewContext(`(async () => { ${publishScript} })()`, {
+		process: {
+			env: {
+				RELEASE_ID: "42",
+				RELEASE_SHA: sha,
+				RELEASE_TAG: "v3.0.0-beta.5",
+			},
+		},
+		context: { repo: { owner: "fixture", repo: "keyzori" } },
+		core: {
+			summary: {
+				addLink: () => ({ write: async () => {} }),
+			},
+		},
+		github: {
+			paginate: async () => [
+				{ name: "openapi.json", state: "uploaded", size: 10 },
+				{ name: "LICENSE", state: "uploaded", size: 10 },
+				{ name: "SHA256SUMS", state: "uploaded", size: 10 },
+			],
+			rest: {
+				repos: {
+					getRelease: async () => ({
+						data: {
+							id: 42,
+							draft: true,
+							immutable: false,
+							tag_name: "v3.0.0-beta.5",
+						},
+					}),
+					getCommit: async () => ({ data: { sha } }),
+					listReleaseAssets: () => {},
+					updateRelease: async (payload: unknown) => {
+						updates.push(payload);
+						return {
+							data: {
+								draft: false,
+								tag_name: object(payload).tag_name,
+								html_url:
+									"https://github.com/fixture/keyzori/releases/tag/v3.0.0-beta.5",
+							},
+						};
+					},
+				},
+			},
+		},
+	});
+	expect(updates).toEqual([
+		expect.objectContaining({
+			release_id: 42,
+			tag_name: "v3.0.0-beta.5",
+			draft: false,
+		}),
+	]);
+});
+
+test("release-images record preserves tag_name when patching the draft release", async () => {
+	const sha = "a".repeat(40);
+	const tag = "v3.0.0-beta.5";
+	const amd64 = `sha256:${"b".repeat(64)}`;
+	const arm64 = `sha256:${"c".repeat(64)}`;
+	const patches: Record<string, unknown>[] = [];
+	let dropTagInReply = false;
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			const pathname = new URL(request.url).pathname;
+			if (
+				request.method === "GET" &&
+				pathname === "/repos/fixture/keyzori/releases/42"
+			) {
+				return Response.json({
+					id: 42,
+					draft: true,
+					immutable: false,
+					tag_name: tag,
+					body: "Release notes.",
+				});
+			}
+			if (
+				request.method === "GET" &&
+				pathname ===
+					`/repos/fixture/keyzori/commits/${encodeURIComponent(`tags/${tag}`)}`
+			) {
+				return Response.json({ sha });
+			}
+			if (
+				request.method === "PATCH" &&
+				pathname === "/repos/fixture/keyzori/releases/42"
+			) {
+				const payload = object(await request.json());
+				patches.push(payload);
+				return Response.json({
+					id: 42,
+					draft: true,
+					immutable: false,
+					tag_name: dropTagInReply
+						? "untagged-reset"
+						: (payload.tag_name ?? "untagged-missing"),
+					body: payload.body,
+				});
+			}
+			return new Response("Not found", { status: 404 });
+		},
+	});
+	const work = await mkdtemp(join(tmpdir(), "kz-release-images-"));
+	try {
+		await Bun.write(
+			join(work, "digests/amd64.txt"),
+			`ghcr.io/fixture/server@${amd64}\n`,
+		);
+		await Bun.write(
+			join(work, "digests/arm64.txt"),
+			`ghcr.io/fixture/server@${arm64}\n`,
+		);
+		const outputFile = join(work, "github-output.txt");
+		await Bun.write(outputFile, "");
+		const script = resolve(
+			import.meta.dir,
+			"../../../.github/scripts/release-images.ts",
+		);
+		const env = {
+			...process.env,
+			GITHUB_API_URL: `http://127.0.0.1:${server.port}`,
+			GITHUB_REPOSITORY: "fixture/keyzori",
+			GITHUB_OUTPUT: outputFile,
+			GH_TOKEN: "fixture-token",
+			RELEASE_ID: "42",
+			RELEASE_TAG: tag,
+			SOURCE_SHA: sha,
+		};
+		const runRecord = async () => {
+			const child = Bun.spawn([process.execPath, script, "record"], {
+				cwd: work,
+				env,
+				stdout: "ignore",
+				stderr: "ignore",
+			});
+			return child.exited;
+		};
+		expect(await runRecord()).toBe(0);
+		expect(patches).toHaveLength(1);
+		expect(patches[0]?.tag_name).toBe(tag);
+		expect(typeof patches[0]?.body).toBe("string");
+
+		dropTagInReply = true;
+		expect(await runRecord()).not.toBe(0);
+	} finally {
+		await server.stop(true);
+		await rm(work, { recursive: true, force: true });
+	}
 });

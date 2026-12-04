@@ -2,6 +2,7 @@ import { Database } from "./database/Database";
 import { Redis } from "./redis/Redis";
 import { AuthService } from "./auth/AuthService";
 import { ClientIpResolver } from "./http/ClientIpResolver";
+import { ClientVersionPolicy } from "./http/ClientVersionPolicy";
 import { RequestService } from "./http/RequestService";
 import { RequestTracker } from "./http/RequestTracker";
 import { RateLimiter } from "./http/RateLimiter";
@@ -91,6 +92,7 @@ export class ServerServices {
 			config.peerRequestsPerMinute,
 			this.metrics,
 			Math.min(this.redis.maxPending, 16 * this.database.poolSize),
+			new ClientVersionPolicy(version, config.maxClientVersionLag),
 		);
 		const idem = new IdempotencyService(
 			this.database,

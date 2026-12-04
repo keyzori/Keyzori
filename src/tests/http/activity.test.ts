@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { TestHttp } from "../fixtures/TestHttp";
+import { version } from "../../version";
 import { t } from "elysia";
 import { checkedJSON } from "../fixtures/Json";
 
@@ -59,8 +60,30 @@ test("real WebSocket handshake, replay, duplicate subscribe and revoked credenti
 	});
 	const url = new URL("/events/stream", context.app.server?.url);
 	url.protocol = "ws:";
+	for (const headers of [
+		{ Authorization: `Bearer ${key.credential}` },
+		{
+			Authorization: `Bearer ${key.credential}`,
+			"X-Keyzori-Client-Version": "3.0.0-beta.1",
+		},
+	]) {
+		const unsupported = new WebSocket(url, { headers });
+		let openedUnsupported = false;
+		unsupported.addEventListener("open", () => {
+			openedUnsupported = true;
+		});
+		await new Promise<void>((resolve) => {
+			unsupported.addEventListener("close", () => resolve(), { once: true });
+			unsupported.addEventListener("error", () => resolve(), { once: true });
+		});
+		unsupported.terminate();
+		expect(openedUnsupported).toBe(false);
+	}
 	const socket = new WebSocket(url, {
-		headers: { Authorization: `Bearer ${key.credential}` },
+		headers: {
+			Authorization: `Bearer ${key.credential}`,
+			"X-Keyzori-Client-Version": version,
+		},
 	});
 	const frames: unknown[] = [];
 	socket.addEventListener("message", (event) =>
@@ -91,7 +114,10 @@ test("real WebSocket handshake, replay, duplicate subscribe and revoked credenti
 		body: { ids: [key.id] },
 	});
 	const rejected = new WebSocket(url, {
-		headers: { Authorization: `Bearer ${key.credential}` },
+		headers: {
+			Authorization: `Bearer ${key.credential}`,
+			"X-Keyzori-Client-Version": version,
+		},
 	});
 	let opened = false;
 	rejected.addEventListener("open", () => {

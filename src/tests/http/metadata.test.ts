@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { TestHttp } from "../fixtures/TestHttp";
+import { version } from "../../version";
 import type { $Metadata } from "../../types/metadata";
 import type { $Operation } from "../../types/operation";
 import { t } from "elysia";
@@ -153,6 +154,7 @@ describe("recursive metadata HTTP and persistence", () => {
 			headers: {
 				Authorization: `Bearer ${context.master}`,
 				"Content-Type": "application/json",
+				"X-Keyzori-Client-Version": version,
 			},
 			body: `{"name":"Deep","metadata":${'{"child":'.repeat(10000)}true${"}".repeat(10000)}}`,
 		});

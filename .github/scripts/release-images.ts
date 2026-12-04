@@ -312,8 +312,15 @@ async function main() {
 			);
 			const updated = recordCheckpoint(body, record);
 			if (updated !== body) {
-				const saved = await request(`/releases/${id}`, { body: updated });
-				assert.ok(saved.draft === true && typeof saved.body === "string");
+				const saved = await request(`/releases/${id}`, {
+					tag_name: source.tag,
+					body: updated,
+				});
+				assert.ok(
+					saved.draft === true &&
+						saved.tag_name === source.tag &&
+						typeof saved.body === "string",
+				);
 				assert.deepEqual(readCheckpoint(saved.body, source), record);
 			}
 		}

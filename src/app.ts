@@ -20,6 +20,7 @@ import type { RequestTracker } from "./core/http/RequestTracker";
 import type { Logger } from "./core/observability/Logger";
 import type { Metrics } from "./core/observability/Metrics";
 import type { $ApplicationServices } from "./types/application";
+import { version } from "./version";
 
 export const createApp = (
 	services: $ApplicationServices,
@@ -45,6 +46,7 @@ export const createApp = (
 			"Cache-Control": "no-store",
 			"X-Content-Type-Options": "nosniff",
 			"Referrer-Policy": "no-referrer",
+			"X-Keyzori-Server-Version": version,
 		})
 		.onRequest(async ({ request, set, server }) => {
 			const context = tracker.begin(request);
@@ -69,8 +71,13 @@ export const createApp = (
 				credentials: false,
 				preflight: false,
 				methods: ["POST", "OPTIONS"],
-				allowedHeaders: ["Content-Type", "Idempotency-Key"],
-				exposeHeaders: ["X-Request-Id"],
+				allowedHeaders: [
+					"Authorization",
+					"Content-Type",
+					"Idempotency-Key",
+					"X-Keyzori-Client-Version",
+				],
+				exposeHeaders: ["X-Request-Id", "X-Keyzori-Server-Version"],
 				maxAge: 0,
 			}),
 		)

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { TestHttp } from "../fixtures/TestHttp";
+import { version } from "../../version";
 import { t } from "elysia";
 import type { TSchema } from "typebox";
 import { userModel } from "../../plugins/users/model";
@@ -345,6 +346,7 @@ test("query text and malformed UTF-8 fail safely while ordinary Unicode stays in
 			headers: {
 				Authorization: `Bearer ${context.master}`,
 				"Content-Type": "application/json",
+				"X-Keyzori-Client-Version": version,
 			},
 			body: invalidUtf8,
 		}),

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { version } from "../../version";
 
 /** Real Bun client used unchanged against the source process and tested image. */
 export class RuntimeSocket {
@@ -7,11 +8,20 @@ export class RuntimeSocket {
 	private wake: (() => void) | undefined;
 	private failure: Error | undefined;
 	readonly closed: Promise<CloseEvent>;
-	constructor(origin: URL, credential: string) {
+	constructor(
+		origin: URL,
+		credential: string,
+		clientVersion: string | null = version,
+	) {
 		const url = new URL("/events/stream", origin);
 		url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
 		this.socket = new WebSocket(url, {
-			headers: { Authorization: `Bearer ${credential}` },
+			headers: {
+				Authorization: `Bearer ${credential}`,
+				...(clientVersion === null
+					? {}
+					: { "X-Keyzori-Client-Version": clientVersion }),
+			},
 		});
 		this.closed = new Promise((resolve) =>
 			this.socket.addEventListener(
