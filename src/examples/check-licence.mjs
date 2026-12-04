@@ -2,7 +2,7 @@ const apiKey = process.env.KEYZORI_API_KEY;
 if (!apiKey) throw new Error("Set KEYZORI_API_KEY to your backend API key.");
 const licence = process.env.KEYZORI_LICENCE;
 if (!licence) throw new Error("Set KEYZORI_LICENCE to your test licence.");
-const clientVersion = process.env.KEYZORI_CLIENT_VERSION ?? "3.0.0-beta.4"; // x-release-please-version
+const clientVersion = process.env.KEYZORI_CLIENT_VERSION ?? "3.0.0-beta.5"; // x-release-please-version
 
 try {
 	const base = process.env.KEYZORI_URL ?? "http://127.0.0.1:6284";
