@@ -94,6 +94,8 @@ for (const route of operations) {
 				body = { ids: [id], hardwareIds: ["device"] };
 			else if (route.path === "/licenses/ips/remove")
 				body = { ids: [id], ips: ["127.0.0.1"] };
+			else if (route.path === "/validate")
+				body = { license: licenceCredential };
 			else if (route.path.split("/").length > 2) body = { ids: [id] };
 			else if (route.path === "/licenses") body = {};
 			else if (route.path === "/api-keys") body = { name: "test" };
@@ -164,4 +166,240 @@ test("resource collections have stable array shapes and details use path IDs", a
 	if (!first) throw new Error("Expected licence fixture");
 	expect((await context.request(`/licenses?id=${first.id}`)).status).toBe(400);
 	expect((await context.request(`/licenses/${first.id}`)).status).toBe(200);
+});
+
+test("POST /validate requires bearer authentication while OPTIONS /validate remains public preflight", async () => {
+	const response = await context.request("/validate", {
+		method: "POST",
+		credential: null,
+		body: { license: licenceCredential },
+	});
+	expect(response.status).toBe(401);
+	expect(response.headers.get("www-authenticate")).toBe("Bearer");
+
+	const preflight = await context.request("/validate", {
+		method: "OPTIONS",
+		credential: null,
+	});
+	expect(preflight.status).toBe(204);
+});
+
+test("POST /validate enforces credential state, explicit scope and group visibility", async () => {
+	const groupA = await checkedJSON(
+		await context.request("/groups", {
+			method: "POST",
+			body: { name: "Validate Group A" },
+		}),
+		t.Object({ data: t.Object({ id: httpModel.id }) }),
+	);
+	const groupB = await checkedJSON(
+		await context.request("/groups", {
+			method: "POST",
+			body: { name: "Validate Group B" },
+		}),
+		t.Object({ data: t.Object({ id: httpModel.id }) }),
+	);
+	await context.request("/groups/enable", {
+		method: "POST",
+		body: { ids: [groupA.data.id, groupB.data.id] },
+	});
+
+	const createLicense = async (groupId: string | null, enable = true) => {
+		const created = await checkedJSON(
+			await context.request("/licenses", {
+				method: "POST",
+				headers: { "Idempotency-Key": Bun.randomUUIDv7() },
+				body: groupId ? { groupId } : {},
+			}),
+			issuedModel,
+		);
+		if (enable) {
+			await context.request("/licenses/enable", {
+				method: "POST",
+				body: { ids: [created.data.id] },
+			});
+		}
+		return created.data;
+	};
+
+	const licA = await createLicense(groupA.data.id, true);
+	const licADisabled = await createLicense(groupA.data.id, false);
+	const licAExpired = await createLicense(groupA.data.id, true);
+	await context.request("/licenses", {
+		method: "PATCH",
+		body: {
+			ids: [licAExpired.id],
+			changes: { expiresAt: "2020-01-01T00:00:00.000Z" },
+		},
+	});
+	const licB = await createLicense(groupB.data.id, true);
+	const licUngrouped = await createLicense(null, true);
+
+	const createApiKey = async (
+		name: string,
+		changes: Record<string, unknown>,
+		enable = true,
+	) => {
+		const issued = await checkedJSON(
+			await context.request("/api-keys", {
+				method: "POST",
+				headers: { "Idempotency-Key": Bun.randomUUIDv7() },
+				body: { name },
+			}),
+			issuedModel,
+		);
+		await context.request("/api-keys", {
+			method: "PATCH",
+			body: { ids: [issued.data.id], changes },
+		});
+		if (enable) {
+			await context.request("/api-keys/enable", {
+				method: "POST",
+				body: { ids: [issued.data.id] },
+			});
+		}
+		return issued.data;
+	};
+
+	// Invalid, disabled, expired and rotated credentials -> 401 with no licence view.
+	const disabledKey = await createApiKey(
+		"disabled-validator",
+		{ scopes: ["licenses:validate"], allGroups: true },
+		false,
+	);
+	const expiredKey = await createApiKey("expired-validator", {
+		scopes: ["licenses:validate"],
+		allGroups: true,
+		expiresAt: "2020-01-01T00:00:00.000Z",
+	});
+	const rotatedKey = await createApiKey("rotated-validator", {
+		scopes: ["licenses:validate"],
+		allGroups: true,
+	});
+	await context.request("/api-keys/rotate", {
+		method: "POST",
+		headers: { "Idempotency-Key": Bun.randomUUIDv7() },
+		body: { ids: [rotatedKey.id] },
+	});
+	for (const badCredential of [
+		null,
+		"not-a-valid-key",
+		disabledKey.credential,
+		expiredKey.credential,
+		rotatedKey.credential,
+	]) {
+		const res = await context.request("/validate", {
+			method: "POST",
+			credential: badCredential,
+			body: { license: licA.credential },
+		});
+		expect(res.status).toBe(401);
+		expect(await res.json()).toMatchObject({ ok: false, data: null });
+	}
+
+	// Authenticated key missing licenses:validate (even with other licenses:* concrete grants) -> 403.
+	const legacyKey = await createApiKey("legacy-license-reader", {
+		scopes: [
+			"licenses:read",
+			"licenses:create",
+			"licenses:update",
+			"licenses:delete",
+			"licenses:enable",
+			"licenses:disable",
+			"licenses:rotate",
+		],
+		allGroups: true,
+	});
+	expect(
+		(
+			await context.request("/validate", {
+				method: "POST",
+				credential: legacyKey.credential,
+				body: { license: licA.credential },
+			})
+		).status,
+	).toBe(403);
+
+	// Wildcard licenses:* expands to include licenses:validate.
+	const wildcardKey = await createApiKey("wildcard-validator", {
+		scopes: ["licenses:*"],
+		groupIds: [groupA.data.id],
+	});
+	const wildcardRes = await context.request("/validate", {
+		method: "POST",
+		credential: wildcardKey.credential,
+		body: { license: licA.credential },
+	});
+	expect(wildcardRes.status).toBe(200);
+	expect((await wildcardRes.json()) as Record<string, unknown>).toMatchObject({
+		ok: true,
+		data: { valid: true, code: "VALID", license: { id: licA.id } },
+	});
+
+	// Group-scoped validator visibility rules.
+	const groupAKey = await createApiKey("group-a-validator", {
+		scopes: ["licenses:validate"],
+		groupIds: [groupA.data.id],
+	});
+	const validateWith = async (credential: string, license: string) => {
+		const res = await context.request("/validate", {
+			method: "POST",
+			credential,
+			body: { license },
+		});
+		expect(res.status).toBe(200);
+		return (await res.json()) as {
+			data: { valid: boolean; code: string; license: { id: string } | null };
+		};
+	};
+
+	expect(
+		await validateWith(groupAKey.credential, licA.credential),
+	).toMatchObject({
+		data: { valid: true, code: "VALID", license: { id: licA.id } },
+	});
+	expect(
+		await validateWith(groupAKey.credential, licADisabled.credential),
+	).toMatchObject({
+		data: {
+			valid: false,
+			code: "LICENSE_DISABLED",
+			license: { id: licADisabled.id },
+		},
+	});
+	expect(
+		await validateWith(groupAKey.credential, licAExpired.credential),
+	).toMatchObject({
+		data: {
+			valid: false,
+			code: "LICENSE_EXPIRED",
+			license: { id: licAExpired.id },
+		},
+	});
+	expect(
+		await validateWith(groupAKey.credential, licB.credential),
+	).toMatchObject({
+		data: { valid: false, code: "LICENSE_INVALID", license: null },
+	});
+	expect(
+		await validateWith(groupAKey.credential, licUngrouped.credential),
+	).toMatchObject({
+		data: { valid: false, code: "LICENSE_INVALID", license: null },
+	});
+	expect(
+		await validateWith(groupAKey.credential, "unknown-license"),
+	).toMatchObject({
+		data: { valid: false, code: "LICENSE_INVALID", license: null },
+	});
+
+	// All-groups key can validate ungrouped licences.
+	const allGroupsKey = await createApiKey("all-groups-validator", {
+		scopes: ["licenses:validate"],
+		allGroups: true,
+	});
+	expect(
+		await validateWith(allGroupsKey.credential, licUngrouped.credential),
+	).toMatchObject({
+		data: { valid: true, code: "VALID", license: { id: licUngrouped.id } },
+	});
 });

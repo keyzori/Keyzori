@@ -266,7 +266,6 @@ test("invalid text cannot create resources, alter parents, consume usage or leav
 		await invalid(
 			await context.request("/validate", {
 				method: "POST",
-				credential: null,
 				body: {
 					license: license.data.credential,
 					hardwareId: bad,
@@ -298,7 +297,11 @@ test("invalid text cannot create resources, alter parents, consume usage or leav
 		await expect(
 			context.services.validation.validate(
 				{ license: license.data.credential, hardwareId: bad },
-				{ requestId: Bun.randomUUIDv7(), clientIp: "127.0.0.1" },
+				{
+					principal: { kind: "root", id: "root", name: "Root", scopes: [] },
+					requestId: Bun.randomUUIDv7(),
+					clientIp: "127.0.0.1",
+				},
 			),
 		).rejects.toMatchObject({ code: "INVALID_REQUEST" });
 	}

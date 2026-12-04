@@ -146,7 +146,6 @@ test("printable custom formats remain usable after issuance and rotation", async
 		await enable("/licenses", issued.data.id);
 		const validation = await context.request("/validate", {
 			method: "POST",
-			credential: null,
 			body: { license: issued.data.credential },
 		});
 		expect((await checkedJSON(validation, validationResponse)).data.code).toBe(
@@ -157,7 +156,6 @@ test("printable custom formats remain usable after issuance and rotation", async
 		});
 		const fresh = await context.request("/validate", {
 			method: "POST",
-			credential: null,
 			body: { license: rotated.data[0]?.credential },
 		});
 		expect((await checkedJSON(fresh, validationResponse)).data.valid).toBe(
@@ -165,7 +163,6 @@ test("printable custom formats remain usable after issuance and rotation", async
 		);
 		const stale = await context.request("/validate", {
 			method: "POST",
-			credential: null,
 			body: { license: issued.data.credential },
 		});
 		expect((await checkedJSON(stale, validationResponse)).data.code).toBe(
@@ -184,7 +181,6 @@ test("printable custom formats remain usable after issuance and rotation", async
 		expect(groupLicense.data.credential.startsWith(" kz ::")).toBe(true);
 		const groupValidation = await context.request("/validate", {
 			method: "POST",
-			credential: null,
 			body: {
 				license: groupLicense.data.credential,
 				expectedGroupId: group.data.id,

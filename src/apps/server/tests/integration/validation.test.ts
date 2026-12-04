@@ -134,14 +134,18 @@ test("both validation statements are dispatched in order while a rotation holds 
 	});
 	const reader = new ValidationReader(
 		context.database,
+		context.auth,
 		new Eligibility(context.settings, context.ip),
 		new LicenseView(context.meters),
 	);
+	const root = context.operation().principal;
 	const reads: ReturnType<ValidationReader["read"]>[] = [];
 	try {
 		await waitForGate(held.promise, writer);
 		for (const license of [issued.credential, replacement])
-			reads.push(reader.read({ license }, "127.0.0.1", Date.now() + 4000));
+			reads.push(
+				reader.read({ license }, root, "127.0.0.1", Date.now() + 4000),
+			);
 		await waitForGate(
 			context.fixture.waitForBlockedQuery(
 				'%from "licenses"%for share skip locked%',
@@ -375,9 +379,11 @@ test("distinct locked credentials leave pool capacity for unrelated validation",
 	const database = new Database(context.fixture.url, 3);
 	const reader = new ValidationReader(
 		database,
+		context.auth,
 		new Eligibility(context.settings, context.ip),
 		new LicenseView(context.meters),
 	);
+	const root = context.operation().principal;
 	const held = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const writer = context.database.orm.transaction(async (tx) => {
@@ -395,7 +401,7 @@ test("distinct locked credentials leave pool capacity for unrelated validation",
 		await release.promise;
 	});
 	const read = (license: string, until: number) =>
-		reader.read({ license }, "127.0.0.1", until);
+		reader.read({ license }, root, "127.0.0.1", until);
 	const pending: ReturnType<typeof read>[] = [];
 	let short: Promise<unknown> | undefined;
 	try {
@@ -759,5 +765,346 @@ test("bulk updates reject more than 256 requested licence-meter pairs before wri
 			.from(meters)
 			.where(eq(meters.licenseId, id));
 		expect(rows).toEqual([]);
+	}
+});
+
+async function scopedValidator(
+	name: string,
+	scopes: ("licenses:validate" | "licenses:read" | "licenses:*")[],
+	options: {
+		allGroups?: boolean;
+		groupIds?: string[];
+		expiresAt?: string;
+	} = {},
+) {
+	const issued = await context.apiKeys.create({ name }, context.operation());
+	await context.apiKeys.update(
+		{
+			ids: [issued.data.id],
+			changes: {
+				scopes,
+				allGroups: options.allGroups ?? false,
+				...(options.groupIds ? { groupIds: options.groupIds } : {}),
+				...(options.expiresAt ? { expiresAt: options.expiresAt } : {}),
+			},
+		},
+		context.operation(),
+	);
+	await context.apiKeys.enable({ ids: [issued.data.id] }, context.operation());
+	const principal = await context.auth.authenticate(
+		`Bearer ${issued.credential}`,
+	);
+	return {
+		id: issued.data.id,
+		credential: issued.credential,
+		operation: (deadlineAt?: number) => ({
+			...context.operation(),
+			principal,
+			...(deadlineAt === undefined ? {} : { deadlineAt }),
+		}),
+	};
+}
+
+test("concurrent validation batches partition by credential evidence and isolate group grants", async () => {
+	const groupA = await context.groups.create(
+		{ name: "Batch Group A" },
+		context.operation(),
+	);
+	const groupB = await context.groups.create(
+		{ name: "Batch Group B" },
+		context.operation(),
+	);
+	await context.groups.enable(
+		{ ids: [groupA.data.id, groupB.data.id] },
+		context.operation(),
+	);
+	const licA = await context.licenses.create(
+		{ groupId: groupA.data.id },
+		context.operation(),
+	);
+	const licUngrouped = await active();
+	await context.licenses.enable({ ids: [licA.data.id] }, context.operation());
+
+	const keyA = await scopedValidator("batch-key-a", ["licenses:validate"], {
+		groupIds: [groupA.data.id],
+	});
+	const keyB = await scopedValidator("batch-key-b", ["licenses:validate"], {
+		groupIds: [groupB.data.id],
+	});
+	const keyAll = await scopedValidator("batch-key-all", ["licenses:validate"], {
+		allGroups: true,
+	});
+
+	const arrived = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const ping = context.redis.ping.bind(context.redis);
+	let ready = 0;
+	const gate = spyOn(context.redis, "ping").mockImplementation(
+		async (deadline) => {
+			const available = await ping(deadline);
+			if (++ready === 6) arrived.resolve();
+			await release.promise;
+			return available;
+		},
+	);
+	const pending = Promise.all([
+		context.validation.validate({ license: licA.credential }, keyA.operation()),
+		context.validation.validate({ license: licA.credential }, keyB.operation()),
+		context.validation.validate(
+			{ license: licUngrouped.credential },
+			keyA.operation(),
+		),
+		context.validation.validate(
+			{ license: licUngrouped.credential },
+			keyAll.operation(),
+		),
+		context.validation.validate(
+			{ license: licA.credential },
+			keyAll.operation(),
+		),
+		context.validation.validate({ license: "unknown-key" }, keyA.operation()),
+	]);
+	try {
+		await waitForGate(arrived.promise, pending);
+		release.resolve();
+		const [aOnA, bOnA, aOnUngrouped, allOnUngrouped, allOnA, unknown] =
+			await pending;
+		expect(aOnA.data).toMatchObject({
+			valid: true,
+			code: "VALID",
+			license: { id: licA.data.id },
+		});
+		expect(bOnA.data).toMatchObject({
+			valid: false,
+			code: "LICENSE_INVALID",
+			license: null,
+		});
+		expect(aOnUngrouped.data).toMatchObject({
+			valid: false,
+			code: "LICENSE_INVALID",
+			license: null,
+		});
+		expect(allOnUngrouped.data).toMatchObject({
+			valid: true,
+			code: "VALID",
+			license: { id: licUngrouped.data.id },
+		});
+		expect(allOnA.data).toMatchObject({
+			valid: true,
+			code: "VALID",
+			license: { id: licA.data.id },
+		});
+		expect(unknown.data).toMatchObject({
+			valid: false,
+			code: "LICENSE_INVALID",
+			license: null,
+		});
+	} finally {
+		release.resolve();
+		gate.mockRestore();
+	}
+});
+
+test("contended validation observes mid-wait group/scope revocation and group moves independently per caller", async () => {
+	const groupA = await context.groups.create(
+		{ name: "Revoke Group A" },
+		context.operation(),
+	);
+	const groupB = await context.groups.create(
+		{ name: "Revoke Group B" },
+		context.operation(),
+	);
+	await context.groups.enable(
+		{ ids: [groupA.data.id, groupB.data.id] },
+		context.operation(),
+	);
+	const licA = await context.licenses.create(
+		{ groupId: groupA.data.id },
+		context.operation(),
+	);
+	await context.licenses.enable({ ids: [licA.data.id] }, context.operation());
+
+	const holder = await scopedValidator(
+		"contended-holder",
+		["licenses:validate"],
+		{
+			groupIds: [groupA.data.id],
+		},
+	);
+	const groupRevoked = await scopedValidator(
+		"contended-group-revoked",
+		["licenses:validate"],
+		{ groupIds: [groupA.data.id] },
+	);
+	const scopeRevoked = await scopedValidator(
+		"contended-scope-revoked",
+		["licenses:validate"],
+		{ groupIds: [groupA.data.id] },
+	);
+	const outsider = await scopedValidator(
+		"contended-outsider",
+		["licenses:validate"],
+		{ groupIds: [groupB.data.id] },
+	);
+
+	// An outsider does not block on a licence outside its groups.
+	const held = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const writer = context.database.orm.transaction(async (tx) => {
+		await tx
+			.select({ id: licenses.id })
+			.from(licenses)
+			.where(eq(licenses.id, licA.data.id))
+			.for("update");
+		held.resolve();
+		await release.promise;
+	});
+	let holderCall: Promise<unknown> | undefined;
+	let groupRevokedCall: Promise<unknown> | undefined;
+	let scopeRevokedCall: Promise<unknown> | undefined;
+	try {
+		await waitForGate(held.promise, writer);
+		expect(
+			(
+				await context.validation.validate(
+					{ license: licA.credential },
+					outsider.operation(Date.now() + 1000),
+				)
+			).data,
+		).toMatchObject({ valid: false, code: "LICENSE_INVALID", license: null });
+
+		// Holder blocks on the licence row lock; the other two queue behind it on waitForKey.
+		holderCall = context.validation.validate(
+			{ license: licA.credential },
+			holder.operation(Date.now() + 5000),
+		);
+		await waitForGate(
+			context.fixture.waitForBlockedQuery('%from "licenses"%for share%'),
+			holderCall,
+		);
+		groupRevokedCall = context.validation.validate(
+			{ license: licA.credential },
+			groupRevoked.operation(Date.now() + 5000),
+		);
+		scopeRevokedCall = context.validation.validate(
+			{ license: licA.credential },
+			scopeRevoked.operation(Date.now() + 5000),
+		);
+
+		// Revoke group and scope on the queued principals before the licence lock releases.
+		await context.apiKeys.update(
+			{ ids: [groupRevoked.id], changes: { groupIds: [groupB.data.id] } },
+			context.operation(),
+		);
+		await context.apiKeys.update(
+			{ ids: [scopeRevoked.id], changes: { scopes: ["licenses:read"] } },
+			context.operation(),
+		);
+		release.resolve();
+		await writer;
+
+		expect(await holderCall).toMatchObject({
+			data: { valid: true, code: "VALID", license: { id: licA.data.id } },
+		});
+		expect(await groupRevokedCall).toMatchObject({
+			data: { valid: false, code: "LICENSE_INVALID", license: null },
+		});
+		await expect(scopeRevokedCall).rejects.toMatchObject({
+			code: "FORBIDDEN",
+		});
+	} finally {
+		release.resolve();
+		await Promise.allSettled([
+			writer,
+			holderCall,
+			groupRevokedCall,
+			scopeRevokedCall,
+		]);
+	}
+
+	// Moving a licence out of a caller's group while waiting on the lock is also enforced by the snapshot join.
+	const movedHeld = Promise.withResolvers<void>();
+	const movedRelease = Promise.withResolvers<void>();
+	const mover = context.database.orm.transaction(async (tx) => {
+		await tx
+			.select({ id: licenses.id })
+			.from(licenses)
+			.where(eq(licenses.id, licA.data.id))
+			.for("update");
+		movedHeld.resolve();
+		await movedRelease.promise;
+		await tx
+			.update(licenses)
+			.set({ groupId: groupB.data.id })
+			.where(eq(licenses.id, licA.data.id));
+	});
+	let movedRead: Promise<unknown> | undefined;
+	try {
+		await waitForGate(movedHeld.promise, mover);
+		movedRead = context.validation.validate(
+			{ license: licA.credential },
+			holder.operation(Date.now() + 5000),
+		);
+		await waitForGate(
+			context.fixture.waitForBlockedQuery('%from "licenses"%for share%'),
+			movedRead,
+		);
+		movedRelease.resolve();
+		await mover;
+		expect(await movedRead).toMatchObject({
+			data: { valid: false, code: "LICENSE_INVALID", license: null },
+		});
+	} finally {
+		movedRelease.resolve();
+		await Promise.allSettled([mover, movedRead]);
+	}
+});
+
+test("validation rechecks API-key expiry using database time after waiting on a lock", async () => {
+	const lic = await active();
+	const [clock] = await context.database.client<{ now: Date }[]>`
+		select clock_timestamp() as now`;
+	if (!clock) throw new Error("Missing database clock");
+	const expiresAt = new Date(clock.now.getTime() + 450);
+	const expiring = await scopedValidator(
+		"expiring-after-wait",
+		["licenses:validate"],
+		{ allGroups: true, expiresAt: expiresAt.toISOString() },
+	);
+
+	const held = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const writer = context.database.orm.transaction(async (tx) => {
+		await tx
+			.select({ id: licenses.id })
+			.from(licenses)
+			.where(eq(licenses.id, lic.data.id))
+			.for("update");
+		held.resolve();
+		await release.promise;
+	});
+	let pending: Promise<unknown> | undefined;
+	try {
+		await waitForGate(held.promise, writer);
+		pending = context.validation.validate(
+			{ license: lic.credential },
+			expiring.operation(Date.now() + 5000),
+		);
+		await waitForGate(
+			context.fixture.waitForBlockedQuery('%from "licenses"%for share%'),
+			pending,
+		);
+		while (true) {
+			const [dbClock] = await context.database.client<{ now: Date }[]>`
+				select clock_timestamp() as now`;
+			if (dbClock && dbClock.now >= expiresAt) break;
+			await Bun.sleep(25);
+		}
+		release.resolve();
+		await writer;
+		await expect(pending).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+	} finally {
+		release.resolve();
+		await Promise.allSettled([writer, pending]);
 	}
 });

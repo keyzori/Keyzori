@@ -84,6 +84,7 @@ export class TestContext {
 		);
 		this.validation = new ValidationService(
 			this.database,
+			this.auth,
 			this.redis,
 			this.settings,
 			this.ip,

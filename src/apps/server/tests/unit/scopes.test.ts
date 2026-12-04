@@ -26,11 +26,31 @@ describe("independent scope grants", () => {
 		expect(service.validStored(grants)).toBe(true);
 		expect(service.allows(grants, "users:delete")).toBe(true);
 		expect(service.allows(grants, "licenses:rotate")).toBe(false);
+		expect(service.allows(grants, "licenses:validate")).toBe(false);
 		expect(service.allows(grants, "users:new-action")).toBe(false);
 		expect(service.allows(["users:*"], "users:read")).toBe(false);
 		expect(service.allows(["users:read", "unknown:read"], "users:read")).toBe(
 			false,
 		);
+	});
+
+	test("licenses:* expands to include licenses:validate while legacy concrete grants do not inherit it", () => {
+		const expanded = service.validate(["licenses:*"]);
+		expect(expanded).toContain("licenses:validate");
+		expect(service.allows(expanded, "licenses:validate")).toBe(true);
+
+		const legacyConcrete = [
+			"licenses:read",
+			"licenses:create",
+			"licenses:update",
+			"licenses:delete",
+			"licenses:enable",
+			"licenses:disable",
+			"licenses:rotate",
+		];
+		expect(service.validStored(legacyConcrete)).toBe(true);
+		expect(service.allows(legacyConcrete, "licenses:read")).toBe(true);
+		expect(service.allows(legacyConcrete, "licenses:validate")).toBe(false);
 	});
 
 	test("empty grants authorize nothing and families cannot grant operator access", () => {

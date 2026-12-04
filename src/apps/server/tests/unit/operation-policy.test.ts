@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
 	assertOperations,
+	operationAuthority,
 	operationFor,
 	operations,
 } from "../../core/http/operations";
@@ -25,4 +26,16 @@ test("specific resource operations take precedence over parameterized reads", ()
 	expect(
 		new Set(operations.map((value) => `${value.method}:${value.path}`)).size,
 	).toBe(operations.length);
+});
+
+test("POST /validate requires licenses:validate while OPTIONS /validate remains public preflight", () => {
+	const postValidate = operationFor("POST", "/validate");
+	const optionsValidate = operationFor("OPTIONS", "/validate");
+	expect(postValidate?.access).toBe("licenses:validate");
+	expect(optionsValidate?.access).toBe("public");
+	expect(operationAuthority(postValidate!)).toEqual({
+		required: ["licenses:validate"],
+		conditional: [],
+		allGroups: false,
+	});
 });

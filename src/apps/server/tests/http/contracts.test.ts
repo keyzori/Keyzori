@@ -39,7 +39,6 @@ test("JSON success, denial and errors use one contract with correlation", async 
 	});
 	const denied = await context.request("/validate", {
 		method: "POST",
-		credential: null,
 		body: { license: "unknown" },
 	});
 	expect(denied.status).toBe(200);
@@ -79,7 +78,6 @@ test("secrets are one-time and licence possession grants validation only", async
 	).toBe(401);
 	const validate = await context.request("/validate", {
 		method: "POST",
-		credential: null,
 		body: { license: result.data.credential },
 	});
 	const decision = await checkedJSON(
@@ -222,20 +220,25 @@ test("invalid fields and body types fail without echoing secrets", async () => {
 		const response = await context.request("/validate", {
 			method: "POST",
 			body,
-			credential: null,
 		});
 		expect(response.status).toBe(400);
 		expect(await response.text()).not.toContain("SENSITIVE");
 	}
 	const media = await fetch(new URL("/validate", context.app.server?.url), {
 		method: "POST",
-		headers: { "content-type": "text/plain" },
+		headers: {
+			authorization: `Bearer ${context.master}`,
+			"content-type": "text/plain",
+		},
 		body: "secret",
 	});
 	expect(media.status).toBe(415);
 	const oversized = await fetch(new URL("/validate", context.app.server?.url), {
 		method: "POST",
-		headers: { "content-type": "application/json" },
+		headers: {
+			authorization: `Bearer ${context.master}`,
+			"content-type": "application/json",
+		},
 		body: JSON.stringify({ license: "x".repeat(1048576) }),
 	});
 	expect(oversized.status).toBe(413);

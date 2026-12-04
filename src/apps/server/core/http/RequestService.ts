@@ -87,7 +87,7 @@ export class RequestService {
 	) {
 		let pending = this.admitted.get(request);
 		if (!pending) {
-			pending = this.authenticateRequest(request, peer);
+			pending = this.authenticateRequest(request, peer, scope);
 			this.admitted.set(request, pending);
 		}
 		const operation = await pending;
@@ -95,7 +95,13 @@ export class RequestService {
 		this.auth.require(operation.principal, scope);
 		return operation;
 	}
-	private async authenticateRequest(request: Request, peer: string | null) {
+	private isValidation(request: Request, scope?: Exclude<Access, "public">) {
+		return (
+			scope === "licenses:validate" ||
+			this.tracker.operation(request)?.path === "/validate"
+		);
+	}
+	private async prepareContext(request: Request, peer: string | null) {
 		const started = this.tracker.begin(request);
 		this.checkDeadline(started.deadlineAt);
 		const context = {
@@ -107,6 +113,18 @@ export class RequestService {
 			),
 		};
 		const settings = await this.settings.read(undefined, context.deadlineAt);
+		return { context, settings };
+	}
+	private async authenticateRequest(
+		request: Request,
+		peer: string | null,
+		scope: Exclude<Access, "public">,
+	) {
+		const { context, settings } = await this.prepareContext(request, peer);
+		const validation = this.isValidation(request, scope);
+		const limit = validation
+			? settings.validateRequestsPerMinute
+			: settings.adminRequestsPerMinute;
 		let principal: $Principal;
 		try {
 			principal = await this.auth.authenticate(
@@ -120,16 +138,20 @@ export class RequestService {
 				error.status === 401
 			)
 				await this.checkLimit(
-					`invalid:${context.clientIp}`,
-					settings.adminRequestsPerMinute,
+					validation
+						? `invalid:validate:${context.clientIp}`
+						: `invalid:${context.clientIp}`,
+					limit,
 					context.deadlineAt,
 				);
 			throw error;
 		}
 		if (settings.rateLimitEnabled)
 			await this.checkLimit(
-				`${principal.kind}:${principal.id}:${context.clientIp}`,
-				settings.adminRequestsPerMinute,
+				validation
+					? `validate:${principal.kind}:${principal.id}:${context.clientIp}`
+					: `${principal.kind}:${principal.id}:${context.clientIp}`,
+				limit,
 				context.deadlineAt,
 			);
 		this.checkDeadline(context.deadlineAt);
@@ -142,17 +164,7 @@ export class RequestService {
 		};
 	}
 	async runtime(request: Request, peer: string | null) {
-		const started = this.tracker.begin(request);
-		this.checkDeadline(started.deadlineAt);
-		const context = {
-			...started,
-			clientIp: await this.ip.resolve(
-				peer,
-				request.headers,
-				started.deadlineAt,
-			),
-		};
-		const settings = await this.settings.read(undefined, context.deadlineAt);
+		const { context, settings } = await this.prepareContext(request, peer);
 		if (settings.rateLimitEnabled)
 			await this.checkLimit(
 				`validate:${context.clientIp}`,

@@ -1,6 +1,12 @@
 import { Database } from "../../core/database/Database";
 import { HttpError } from "../../core/http/HttpError";
 import { expect, mock, spyOn, test } from "bun:test";
+import { createApp } from "../../app";
+import { ServerServices } from "../../core/ServerServices";
+import { Config } from "../../core/config/Config";
+import { KeyGenerator } from "../../core/security/KeyGenerator";
+import { SecretHasher } from "../../core/security/SecretHasher";
+import { settingsDefaults } from "../../plugins/settings/defaults";
 import { HealthService } from "../../plugins/health/HealthService";
 import {
 	Metrics,
@@ -136,5 +142,127 @@ test("database probe diagnostics keep a safe cause across 503 normalisation", as
 	} finally {
 		reserve.mockRestore();
 		await database.close();
+	}
+});
+
+test("POST /validate authenticates once, charges validateRequestsPerMinute once, and isolates budgets", async () => {
+	const master = new KeyGenerator().master();
+	const services = new ServerServices(
+		new Config({
+			KZ_DATABASE_URL: "postgresql://fixture:fixture@127.0.0.1:1/keyzori",
+			KZ_REDIS_URL: "redis://127.0.0.1:1",
+			KZ_MASTER_KEY: master,
+			KZ_LOG_LEVEL: "error",
+			KZ_TRUSTED_PROXIES: "127.0.0.1",
+			KZ_CLIENT_IP_HEADERS: "x-forwarded-for",
+		}),
+		undefined,
+		{ isolatePublication: true },
+	);
+	const bucket = (name: string) => `kz:rate:${new SecretHasher().hash(name)}`;
+	const hits = new Map<string, number>();
+	let forceLimiterOutage = false;
+	const redis = spyOn(services.redis, "send").mockImplementation(
+		async (command, args) => {
+			if (command === "PING") return "PONG";
+			if (forceLimiterOutage) throw new Error("Redis unavailable");
+			const key = args[2];
+			if (!key) throw new Error("Missing rate bucket");
+			const count = (hits.get(key) ?? 0) + 1;
+			hits.set(key, count);
+			return [count, 60000];
+		},
+	);
+	const authenticate = spyOn(services.auth, "authenticate");
+	const ip = spyOn(services.ip, "resolve").mockImplementation(
+		async (peer, headers) =>
+			headers.get("x-forwarded-for") ?? peer ?? "127.0.0.1",
+	);
+	const settings = spyOn(services.settings, "read").mockResolvedValue({
+		...settingsDefaults,
+		rateLimitEnabled: true,
+		validateRequestsPerMinute: 2,
+		adminRequestsPerMinute: 1,
+	});
+	const validate = spyOn(services.validation, "validate").mockResolvedValue({
+		data: {
+			valid: false,
+			code: "LICENSE_INVALID",
+			reason: "License key is invalid",
+			evaluatedAt: new Date().toISOString(),
+			license: null,
+		},
+	});
+	const groups = spyOn(services.groups, "read").mockResolvedValue({
+		data: [],
+		pageLimit: 50,
+		nextCursor: null,
+	});
+	const app = createApp(
+		services,
+		services.tracker,
+		services.logger,
+		services.metrics,
+	);
+	app.listen({ hostname: "127.0.0.1", port: 0 });
+	const postValidate = (credential: string | null, forwardedFor: string) =>
+		fetch(new URL("/validate", app.server?.url), {
+			method: "POST",
+			headers: {
+				...(credential ? { authorization: `Bearer ${credential}` } : {}),
+				"content-type": "application/json",
+				"x-forwarded-for": forwardedFor,
+			},
+			body: JSON.stringify({ license: "unknown" }),
+		});
+	try {
+		for (let i = 0; i < 2; i++) {
+			const ok = await postValidate(master, "203.0.113.10");
+			expect(ok.status).toBe(200);
+		}
+		expect(authenticate).toHaveBeenCalledTimes(2);
+		expect(validate).toHaveBeenCalledTimes(2);
+		expect(hits.get(bucket("validate:root:root:203.0.113.10"))).toBe(2);
+		expect(hits.get(bucket("root:root:203.0.113.10"))).toBeUndefined();
+		expect(hits.get(bucket("peer:127.0.0.1"))).toBe(2);
+
+		const limited = await postValidate(master, "203.0.113.10");
+		expect(limited.status).toBe(429);
+		expect(limited.headers.get("retry-after")).toBe("60");
+		expect(await limited.json()).toMatchObject({
+			error: { code: "RATE_LIMITED" },
+		});
+		expect(validate).toHaveBeenCalledTimes(2);
+
+		// Admin budget for the same principal and resolved IP stays separate.
+		const adminOk = await fetch(new URL("/groups", app.server?.url), {
+			headers: {
+				authorization: `Bearer ${master}`,
+				"x-forwarded-for": "203.0.113.10",
+			},
+		});
+		expect(adminOk.status).toBe(200);
+		expect(hits.get(bucket("root:root:203.0.113.10"))).toBe(1);
+
+		// Invalid credentials on POST /validate charge validateRequestsPerMinute.
+		for (let i = 0; i < 2; i++) {
+			const unauth = await postValidate(null, "203.0.113.11");
+			expect(unauth.status).toBe(401);
+		}
+		expect(hits.get(bucket("invalid:validate:203.0.113.11"))).toBe(2);
+		expect(hits.get(bucket("invalid:203.0.113.11"))).toBeUndefined();
+		expect((await postValidate(null, "203.0.113.11")).status).toBe(429);
+
+		// Limiter outage fails closed as 503.
+		forceLimiterOutage = true;
+		expect((await postValidate(master, "203.0.113.12")).status).toBe(503);
+	} finally {
+		await app.server?.stop(true);
+		services.activity.stop();
+		services.redis.close();
+		await services.database.close();
+		await services.publicationDatabase?.close();
+		for (const m of [redis, authenticate, ip, settings, validate, groups])
+			m.mockRestore();
 	}
 });

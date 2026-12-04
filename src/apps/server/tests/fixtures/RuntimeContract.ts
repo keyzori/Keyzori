@@ -108,6 +108,7 @@ export class RuntimeContract {
 			changes: {
 				scopes: [
 					"licenses:read",
+					"licenses:validate",
 					"usage:read",
 					"usage:consume",
 					"devices:read",
@@ -146,7 +147,12 @@ export class RuntimeContract {
 		assert.equal(repeatedIssue.status, 409);
 		assert.equal((await repeatedIssue.text()).includes(original), false);
 		assert.equal(
-			(await this.data("/validate", "POST", { license: original }, false))
+			(await this.request("/validate", "POST", { license: original }, false))
+				.status,
+			401,
+		);
+		assert.equal(
+			(await this.data("/validate", "POST", { license: original }, credential))
 				.valid,
 			false,
 		);
@@ -163,7 +169,7 @@ export class RuntimeContract {
 			"/validate",
 			"POST",
 			{ license: original, expectedGroupId: group.id },
-			false,
+			credential,
 		);
 		assert.equal(valid.valid, true);
 		const view = record(valid.license);
@@ -181,7 +187,7 @@ export class RuntimeContract {
 					"/validate",
 					"POST",
 					{ license: original, expectedGroupId: null },
-					false,
+					credential,
 				)
 			).valid,
 			false,
@@ -261,7 +267,7 @@ export class RuntimeContract {
 			409,
 		);
 		assert.equal(
-			(await this.data("/validate", "POST", { license: original }, false))
+			(await this.data("/validate", "POST", { license: original }, credential))
 				.valid,
 			true,
 			"Exhaustion must not invalidate a licence",
@@ -273,13 +279,19 @@ export class RuntimeContract {
 		assert.ok(rotated);
 		const replacement = text(rotated.credential);
 		assert.equal(
-			(await this.data("/validate", "POST", { license: original }, false))
+			(await this.data("/validate", "POST", { license: original }, credential))
 				.license,
 			null,
 		);
 		assert.equal(
-			(await this.data("/validate", "POST", { license: replacement }, false))
-				.valid,
+			(
+				await this.data(
+					"/validate",
+					"POST",
+					{ license: replacement },
+					credential,
+				)
+			).valid,
 			true,
 		);
 		assert.equal(
@@ -329,10 +341,19 @@ export class RuntimeContract {
 			(await this.data(`/usage/operations/${accepted.id}`)).historical,
 			true,
 		);
+		const scopedInvalid = await this.data(
+			"/validate",
+			"POST",
+			{ license: replacement },
+			credential,
+		);
+		assert.equal(scopedInvalid.valid, false);
+		assert.equal(scopedInvalid.code, "LICENSE_INVALID");
+		assert.equal(scopedInvalid.license, null);
 		assert.equal(
-			(await this.data("/validate", "POST", { license: replacement }, false))
-				.valid,
-			false,
+			(await this.data("/validate", "POST", { license: replacement }, true))
+				.code,
+			"LICENSE_DISABLED",
 		);
 		return text(license.id);
 	}

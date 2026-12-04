@@ -1,3 +1,5 @@
+const apiKey = process.env.KEYZORI_API_KEY;
+if (!apiKey) throw new Error("Set KEYZORI_API_KEY to your backend API key.");
 const licence = process.env.KEYZORI_LICENCE;
 if (!licence) throw new Error("Set KEYZORI_LICENCE to your test licence.");
 
@@ -5,7 +7,10 @@ try {
 	const base = process.env.KEYZORI_URL ?? "http://127.0.0.1:6284";
 	const response = await fetch(new URL("/validate", base), {
 		method: "POST",
-		headers: { "Content-Type": "application/json" },
+		headers: {
+			Authorization: `Bearer ${apiKey}`,
+			"Content-Type": "application/json",
+		},
 		body: JSON.stringify({ license: licence, expectedGroupId: null }),
 		redirect: "error",
 		signal: AbortSignal.timeout(5000),

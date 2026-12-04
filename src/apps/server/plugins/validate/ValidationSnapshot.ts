@@ -1,4 +1,4 @@
-import { eq, getColumns, sql, type SQL } from "drizzle-orm";
+import { and, eq, getColumns, sql, type SQL } from "drizzle-orm";
 import { groups } from "../../core/database/schema/groups";
 import { licenses } from "../../core/database/schema/licenses";
 import { meters } from "../../core/database/schema/meters";
@@ -71,18 +71,23 @@ function readSnapshots(tx: $Transaction, submitted: SQL, match: SQL) {
 		.leftJoin(settings, eq(settings.id, 1));
 }
 
+function licenseMatch(condition: SQL, groupFilter?: SQL) {
+	return groupFilter ? (and(condition, groupFilter) ?? condition) : condition;
+}
+
 export async function validationSnapshot(
 	tx: $Transaction,
 	licenseId: string | undefined,
 	hardwareId: string | undefined,
 	clientIp: string,
+	groupFilter?: SQL,
 ) {
 	const [row] = await readSnapshots(
 		tx,
 		sql`(values
 		(0, ${licenseId ?? null}::uuid, ${hardwareId ?? null}::text, ${clientIp}::text)
 	) as submitted(slot, id, hardware, ip)`,
-		sql`${licenses.id} = submitted.id`,
+		licenseMatch(sql`${licenses.id} = submitted.id`, groupFilter),
 	);
 	if (!row) throw new Error("Database time unavailable");
 	return row;
@@ -96,12 +101,13 @@ export function validationBatchSnapshots(
 		hardware?: string;
 		ip: string;
 	}[],
+	groupFilter?: SQL,
 ) {
 	return readSnapshots(
 		tx,
 		sql`jsonb_to_recordset(${JSON.stringify(lookups)}::text::jsonb)
 		as submitted(slot integer, hash text, hardware text, ip text)`,
-		sql`${licenses.keyHash} = submitted.hash`,
+		licenseMatch(sql`${licenses.keyHash} = submitted.hash`, groupFilter),
 	);
 }
 

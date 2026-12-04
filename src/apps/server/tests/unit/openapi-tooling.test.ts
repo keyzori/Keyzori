@@ -80,6 +80,12 @@ test("offline OpenAPI preserves registry authority, mandatory idempotency and ex
 		return object(object(media["application/json"]).schema);
 	};
 	expect(requestSchema("/validate").required).toEqual(["license"]);
+	expect(object(object(paths["/validate"]).post)["x-required-scope"]).toBe(
+		"licenses:validate",
+	);
+	expect(object(object(paths["/validate"]).post).security).toEqual([
+		{ bearerAuth: [] },
+	]);
 	const adjustment = requestSchema("/licenses/meters/adjust");
 	expect(adjustment.required).toContain("action");
 	expect(object(adjustment.properties).action).not.toHaveProperty("default");

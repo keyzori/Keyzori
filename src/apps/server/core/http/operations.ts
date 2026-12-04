@@ -14,7 +14,7 @@ export const operations: readonly Operation[] = [
 	{ method: "GET", path: "/live", access: "public" },
 	{ method: "GET", path: "/health", access: "public" },
 	{ method: "GET", path: "/health/diagnostics", access: "root" },
-	{ method: "POST", path: "/validate", access: "public" },
+	{ method: "POST", path: "/validate", access: "licenses:validate" },
 	{ method: "OPTIONS", path: "/validate", access: "public" },
 	{ method: "GET", path: "/metrics", access: "root" },
 	{ method: "GET", path: "/settings", access: "root" },

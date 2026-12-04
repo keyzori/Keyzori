@@ -1,6 +1,7 @@
 /** Concrete capabilities. New actions are never inherited by stored grants. */
 export const actions = [
 	"licenses:read",
+	"licenses:validate",
 	"licenses:create",
 	"licenses:update",
 	"licenses:delete",

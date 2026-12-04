@@ -1,4 +1,4 @@
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { licenses } from "../../core/database/schema/licenses";
 import { ReadBatch } from "../../core/database/ReadBatch";
 import { DatabaseFailure } from "../../core/http/HttpError";
@@ -11,12 +11,15 @@ import {
 } from "./ValidationSnapshot";
 import type { Eligibility } from "./Eligibility";
 import type { LicenseView } from "../licenses/LicenseView";
+import type { AuthService } from "../../core/auth/AuthService";
 import type { Database } from "../../core/database/Database";
+import type { $Principal } from "../../types/auth";
 import type { $Transaction } from "../../types/database";
 import type { $ValidationCode, $ValidationInput } from "../../types/validation";
 
 type Lookup = {
 	hash: string;
+	principal: $Principal;
 	input: Omit<$ValidationInput, "license">;
 	clientIp: string;
 	deadlineAt: number;
@@ -46,6 +49,7 @@ export class ValidationReader {
 
 	constructor(
 		private readonly database: Database,
+		private readonly auth: AuthService,
 		private readonly eligibility: Eligibility,
 		private readonly view: LicenseView,
 	) {
@@ -55,11 +59,13 @@ export class ValidationReader {
 
 	async read(
 		{ license, ...input }: $ValidationInput,
+		principal: $Principal,
 		clientIp: string,
 		deadlineAt = Date.now() + 14000,
 	): Promise<Result> {
-		const lookup = {
+		const lookup: Lookup = {
 			hash: this.hasher.hash(license),
+			principal,
 			input,
 			clientIp,
 			deadlineAt,
@@ -142,17 +148,25 @@ export class ValidationReader {
 	private single(lookup: Lookup) {
 		return this.database.transaction(
 			async (tx) => {
+				const principal = await this.auth.authorize(
+					tx,
+					lookup.principal,
+					"licenses:validate",
+				);
+				const groupFilter = this.auth.groupFilter(principal, licenses.groupId);
 				const [locked] = await tx
 					.select({ id: licenses.id })
 					.from(licenses)
-					.where(eq(licenses.keyHash, lookup.hash))
+					.where(and(eq(licenses.keyHash, lookup.hash), groupFilter))
 					.for("share");
 				const snapshot = await validationSnapshot(
 					tx,
 					locked?.id,
 					lookup.input.hardwareId,
 					lookup.clientIp,
+					groupFilter,
 				);
+				this.auth.requireUnexpired(principal, snapshot.now);
 				return this.evaluate(tx, lookup, snapshot);
 			},
 			"read",
@@ -160,26 +174,86 @@ export class ValidationReader {
 		);
 	}
 
-	private async batch(lookups: Lookup[], deadline: number): Promise<Outcome[]> {
-		return this.database.transaction(
+	private evidenceKey(principal: $Principal) {
+		return principal.kind === "root"
+			? "root"
+			: `api:${principal.id}:${principal.credentialHash}`;
+	}
+
+	private async batch(
+		lookups: Lookup[],
+		_deadline: number,
+	): Promise<Outcome[]> {
+		const partitions = new Map<
+			string,
+			{ principal: $Principal; entries: { index: number; lookup: Lookup }[] }
+		>();
+		for (const [index, lookup] of lookups.entries()) {
+			const key = this.evidenceKey(lookup.principal);
+			let partition = partitions.get(key);
+			if (!partition) {
+				partition = { principal: lookup.principal, entries: [] };
+				partitions.set(key, partition);
+			}
+			partition.entries.push({ index, lookup });
+		}
+		const outcomes: Outcome[] = new Array(lookups.length);
+		await Promise.all(
+			[...partitions.values()].map(async (partition) => {
+				const deadline = Math.max(
+					...partition.entries.map(({ lookup }) => lookup.deadlineAt),
+				);
+				try {
+					await this.batchPartition(
+						partition.principal,
+						partition.entries,
+						deadline,
+						outcomes,
+					);
+				} catch (error) {
+					for (const { index } of partition.entries)
+						outcomes[index] = { error };
+				}
+			}),
+		);
+		return outcomes;
+	}
+
+	private async batchPartition(
+		evidence: $Principal,
+		entries: { index: number; lookup: Lookup }[],
+		deadline: number,
+		outcomes: Outcome[],
+	) {
+		await this.database.transaction(
 			async (tx) => {
-				const hashes = [...new Set(lookups.map((lookup) => lookup.hash))];
+				const principal = await this.auth.authorize(
+					tx,
+					evidence,
+					"licenses:validate",
+				);
+				const groupFilter = this.auth.groupFilter(principal, licenses.groupId);
+				const hashes = [...new Set(entries.map((entry) => entry.lookup.hash))];
 				const lock = tx
 					.select({ id: licenses.id, hash: licenses.keyHash })
 					.from(licenses)
 					.where(
-						sql`${licenses.keyHash} in (select jsonb_array_elements_text(${JSON.stringify(hashes)}::text::jsonb))`,
+						and(
+							sql`${licenses.keyHash} in (select jsonb_array_elements_text(${JSON.stringify(hashes)}::text::jsonb))`,
+							groupFilter,
+						),
 					)
 					.orderBy(asc(licenses.id))
 					.for("share", { skipLocked: true });
 				const snapshot = validationBatchSnapshots(
 					tx,
-					lookups.map((lookup, slot) => ({
+					entries.map((entry, slot) => ({
 						slot,
-						hash: lookup.hash,
-						hardware: lookup.input.hardwareId,
-						ip: lookup.clientIp,
+						hash: entry.lookup.hash,
+						hardware: entry.lookup.input.hardwareId,
+						ip: entry.lookup.clientIp,
 					})),
+					groupFilter,
 				);
 				// Both bound statements use this transaction's connection. Bun sends
 				// them in order, so the snapshot starts after the row locks are taken.
@@ -188,14 +262,15 @@ export class ValidationReader {
 					snapshot.execute(),
 				]);
 				const ids = new Map(locked.map((row) => [row.hash, row.id]));
-				const outcomes: Outcome[] = [];
-				if (snapshots.length !== lookups.length)
+				if (snapshots.length !== entries.length)
 					throw new Error("Incomplete validation snapshot");
+				this.auth.requireUnexpired(principal, snapshots[0]!.now);
 				for (const row of snapshots) {
-					const lookup = lookups[row.slot];
-					if (!lookup) throw new Error("Invalid validation batch slot");
+					const entry = entries[row.slot];
+					if (!entry) throw new Error("Invalid validation batch slot");
+					const { index, lookup } = entry;
 					if (row.license && row.license.id !== ids.get(lookup.hash))
-						outcomes[row.slot] = "busy";
+						outcomes[index] = "busy";
 					else if (
 						row.license &&
 						(row.license.allowedIps.length ||
@@ -207,16 +282,15 @@ export class ValidationReader {
 					)
 						// Network rules and overdue schedules need additional SQL. Evaluate
 						// them under their own lock and deadline, outside this batch.
-						outcomes[row.slot] = "isolated";
+						outcomes[index] = "isolated";
 					else {
 						try {
-							outcomes[row.slot] = await this.evaluate(tx, lookup, row);
+							outcomes[index] = await this.evaluate(tx, lookup, row);
 						} catch (error) {
-							outcomes[row.slot] = { error };
+							outcomes[index] = { error };
 						}
 					}
 				}
-				return outcomes;
 			},
 			"read",
 			deadline,

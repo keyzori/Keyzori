@@ -95,7 +95,6 @@ test("live dependency loss changes health and validation to unavailable", async 
 				await context.request("/validate", {
 					method: "POST",
 					body: { license: "MUST_NOT_LEAK" },
-					credential: null,
 				})
 			).status,
 		).toBe(503);

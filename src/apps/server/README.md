@@ -99,7 +99,7 @@ Compose has three separate bootstrap password inputs described above. Source run
 
 ## Responses and API access
 
-Administrative requests use `Authorization: Bearer <API or master credential>`. JSON mutations use `Content-Type: application/json`. API resources use the spelling `/licenses` in routes and JSON fields.
+API requests (including validation, consumption and administration) use `Authorization: Bearer <API or master credential>`. JSON mutations use `Content-Type: application/json`. API resources use the spelling `/licenses` in routes and JSON fields.
 
 Every JSON response has the typed contract in [Response.ts](core/http/Response.ts):
 
@@ -141,7 +141,7 @@ Only the environment master can manage `/api-keys`, `/settings`, `/metrics` and 
 }
 ```
 
-Permissions are explicit actions such as `licenses:read`, `licenses:create`, `usage:consume`, `usage:adjust`, `devices:register`, `ips:register`, `events:read`, `events:subscribe`, `audits:read` and `webhooks:create`. The complete list is in [scopes.ts](core/auth/scopes.ts). Resource wildcards such as `licenses:*` expand into currently known actions when saved; future actions are not inherited automatically.
+Permissions are explicit actions such as `licenses:read`, `licenses:validate`, `licenses:create`, `usage:consume`, `usage:adjust`, `devices:register`, `ips:register`, `events:read`, `events:subscribe`, `audits:read` and `webhooks:create`. The complete list is in [scopes.ts](core/auth/scopes.ts). Resource wildcards such as `licenses:*` expand into currently known actions when saved; future actions are not inherited automatically.
 
 Selected-group grants exclude ungrouped keys. `allGroups:true` includes all groups and ungrouped keys but does not grant actions. There is no individual-licence scoping. Group creation and user mutations require all-group authority because they create or affect shared resources. Deleting a group additionally requires `licenses:disable`; deleting a user additionally requires `licenses:delete`. Group-scoped user reads are limited to users linked to visible keys.
 
@@ -169,13 +169,13 @@ Using the master or an appropriately authorised API key:
 
 1. `POST /licenses` with `{}` and a unique `Idempotency-Key`. Save `data.id` and `data.credential` securely.
 2. `POST /licenses/enable` with `{"ids":["<id>"]}`.
-3. Call `POST /validate` without API authentication, with `{"license":"<credential>","expectedGroupId":null}`.
+3. Call `POST /validate` from your backend with `Authorization: Bearer <master or scoped API credential>` (requiring `licenses:validate` and `allGroups:true` for ungrouped licences) and `{"license":"<credential>","expectedGroupId":null}`.
 
 To organise the key, create and enable `/groups`, then supply its `groupId` when creating the licence. Enable any linked user too. A credential is disclosed only during creation/rotation and cannot be retrieved later.
 
 ## Validation and key exposure
 
-`POST /validate` requires only the licence credential in its JSON body. It does not consume usage, register devices or register IPs. An eligibility decision returns HTTP 200 with `data:{valid,code,reason,evaluatedAt,license}`. An unknown credential produces `LICENSE_INVALID` and `license:null`. A known key returns its full view even when disabled, expired or rejected for the expected group. Infrastructure failures return an error such as 503, never a successful validity decision.
+`POST /validate` requires backend authentication (`licenses:validate` and group authority, or `allGroups:true` for ungrouped licences) and the licence credential in its JSON body. It does not consume usage, register devices or register IPs. An eligibility decision returns HTTP 200 with `data:{valid,code,reason,evaluatedAt,license}`. Both an unknown credential and a licence outside the caller's groups produce `LICENSE_INVALID` and `license:null`. A visible key returns its full validation view even when disabled, expired or rejected for the expected group. Infrastructure failures return an error such as 503, never a successful validity decision.
 
 `expectedGroupId` has three meanings:
 
