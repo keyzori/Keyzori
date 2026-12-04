@@ -207,11 +207,11 @@ jobs:
                 assets.some(asset => asset.state !== 'uploaded' || asset.size <= 0))
               throw new Error('Release does not contain every completed reference, license and checksum asset');
             const { data: published } = await github.rest.repos.updateRelease({
-              ...context.repo, release_id, draft: false,
+              ...context.repo, release_id, tag_name: release.tag_name, draft: false,
               make_latest: 'false'
             });
-            if (published.draft)
-              throw new Error('GitHub did not publish the release');
+            if (published.draft || published.tag_name !== release.tag_name)
+              throw new Error('GitHub did not publish the release with its expected tag');
             await core.summary.addLink('Published release', published.html_url).write();
       - name: Notify TypeScript SDK of server release
         continue-on-error: true
