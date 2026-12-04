@@ -17,6 +17,7 @@ describe("environment configuration", () => {
 		expect(config.logLevel).toBe("info");
 		expect(config.trustedProxies).toEqual([]);
 		expect(config.clientIpHeaders).toEqual([]);
+		expect(config.maxClientVersionLag).toBe(2);
 		expect(() => new Config({})).toThrow("KZ_DATABASE_URL");
 		expect(() => new Config({ ...environment, KZ_MASTER_KEY: "" })).toThrow(
 			"KZ_MASTER_KEY",
@@ -150,6 +151,19 @@ describe("environment configuration", () => {
 		expect(() => new Config({ ...environment, KZ_MAX_IN_FLIGHT: "0" })).toThrow(
 			"KZ_MAX_IN_FLIGHT",
 		);
+		expect(
+			new Config({ ...environment, KZ_MAX_CLIENT_VERSION_LAG: "0" })
+				.maxClientVersionLag,
+		).toBe(0);
+		expect(
+			new Config({ ...environment, KZ_MAX_CLIENT_VERSION_LAG: "100" })
+				.maxClientVersionLag,
+		).toBe(100);
+		for (const invalid of ["-1", "101", "01", "1.5", "", "abc"])
+			expect(
+				() =>
+					new Config({ ...environment, KZ_MAX_CLIENT_VERSION_LAG: invalid }),
+			).toThrow("KZ_MAX_CLIENT_VERSION_LAG");
 	});
 	test("private webhook exceptions are operator-only bounded JSON and never echo credentials", () => {
 		const origin = "http://127.0.0.1:8443";

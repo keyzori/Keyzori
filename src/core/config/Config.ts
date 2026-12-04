@@ -61,6 +61,7 @@ export class Config {
 	readonly maxInFlight: number;
 	readonly peerRequestsPerMinute: number;
 	readonly maxStreams: number;
+	readonly maxClientVersionLag: number;
 	readonly maintenance: MaintenanceBudgets;
 	readonly eventRetentionDays: number | null;
 
@@ -190,6 +191,12 @@ export class Config {
 			100000,
 		);
 		this.maxStreams = Config.integer(environment, "KZ_MAX_STREAMS", 100, 10000);
+		this.maxClientVersionLag = Config.nonNegativeInteger(
+			environment,
+			"KZ_MAX_CLIENT_VERSION_LAG",
+			2,
+			100,
+		);
 		this.maintenance = {
 			resetRows: Config.integer(
 				environment,
@@ -311,6 +318,24 @@ export class Config {
 			Number(value) > maximum
 		) {
 			throw new ConfigError(name, `must be an integer from 1 to ${maximum}`);
+		}
+		return Number(value);
+	}
+
+	private static nonNegativeInteger(
+		environment: $Environment,
+		name: string,
+		fallback: number,
+		maximum: number,
+	) {
+		const value = environment[name];
+		if (value === undefined) return fallback;
+		if (
+			!/^(0|[1-9][0-9]*)$/.test(value) ||
+			!Number.isSafeInteger(Number(value)) ||
+			Number(value) > maximum
+		) {
+			throw new ConfigError(name, `must be an integer from 0 to ${maximum}`);
 		}
 		return Number(value);
 	}

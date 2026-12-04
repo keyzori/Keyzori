@@ -6,6 +6,7 @@ import { Replay } from "../security/Replay";
 import { success, type ApiResponse } from "./Response";
 import type { Logger } from "../observability/Logger";
 import type { RequestTracker } from "./RequestTracker";
+import { version } from "../../version";
 
 export class HttpBoundary {
 	private readonly input = new InputPolicy();
@@ -186,6 +187,7 @@ export class HttpBoundary {
 		return Response.json(body, {
 			status: mapped.status,
 			headers: {
+				"X-Keyzori-Server-Version": version,
 				...(mapped.retryAfter
 					? { "Retry-After": String(mapped.retryAfter) }
 					: {}),

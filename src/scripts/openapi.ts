@@ -311,7 +311,9 @@ for (const [path, methods] of Object.entries(paths)) {
 				description:
 					status === 429
 						? "Rate limited; Retry-After identifies the retry delay"
-						: "Request failed",
+						: status === 426
+							? "Client version is not supported by this server"
+							: "Request failed",
 				content: {
 					"application/json": {
 						schema: healthSchema
@@ -342,7 +344,8 @@ for (const [path, methods] of Object.entries(paths)) {
 						(!contract.query || object(parameter).in !== "query") &&
 						!(
 							object(parameter).in === "header" &&
-							object(parameter).name === "Idempotency-Key"
+							(object(parameter).name === "Idempotency-Key" ||
+								object(parameter).name === "X-Keyzori-Client-Version")
 						),
 				)
 			: [];
@@ -427,6 +430,23 @@ for (const [path, methods] of Object.entries(paths)) {
 						"Principal/grant/epoch-bound replay cursor; an expired cursor requires snapshot resynchronization.",
 				},
 			);
+		if (
+			contract.access !== "public" &&
+			path !== "/health/diagnostics" &&
+			path !== "/metrics"
+		)
+			parameters.push({
+				in: "header",
+				name: "X-Keyzori-Client-Version",
+				required: true,
+				description:
+					"SemVer 2.0 client version matching the server within KZ_MAX_CLIENT_VERSION_LAG.",
+				schema: {
+					type: "string",
+					minLength: 5,
+					maxLength: 64,
+				},
+			});
 		if (contract.idempotency)
 			parameters.push({
 				in: "header",

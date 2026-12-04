@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { createApp } from "../../app";
 import { ServerServices } from "../../core/ServerServices";
 import { Config } from "../../core/config/Config";
+import { version } from "../../version";
 import { HttpError } from "../../core/http/HttpError";
 import { KeyGenerator } from "../../core/security/KeyGenerator";
 import { SecretHasher } from "../../core/security/SecretHasher";
@@ -203,7 +204,10 @@ test.each([
 			await entered.promise;
 			const rejected = await requests(path, hotRequest);
 			const groups = await requests("/groups?limit=1", {
-				headers: { authorization: "Bearer fixture" },
+				headers: {
+					authorization: "Bearer fixture",
+					"x-keyzori-client-version": version,
+				},
 			});
 			expect(rejected.status).toBe(503);
 			expect(groups.status).toBe(200);

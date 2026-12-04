@@ -1,9 +1,10 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { TestHttp } from "../fixtures/TestHttp";
 import { checkedJSON } from "../fixtures/Json";
 import { t } from "elysia";
 import { httpModel } from "../../core/http/model";
 import { operations } from "../../core/http/operations";
+import { version } from "../../version";
 
 const issuedModel = t.Object({
 	data: t.Object({ id: httpModel.id, credential: t.String() }),
@@ -402,4 +403,88 @@ test("POST /validate enforces credential state, explicit scope and group visibil
 	).toMatchObject({
 		data: { valid: true, code: "VALID", license: { id: licUngrouped.id } },
 	});
+});
+
+test("non-exempt routes enforce X-Keyzori-Client-Version before database auth while exempt routes bypass it", async () => {
+	// Anonymous caller missing both Authorization and X-Keyzori-Client-Version still gets 401.
+	const anon = await context.request("/validate", {
+		method: "POST",
+		credential: null,
+		clientVersion: null,
+		body: { license: licenceCredential },
+	});
+	expect(anon.status).toBe(401);
+	expect(anon.headers.get("www-authenticate")).toBe("Bearer");
+	expect(anon.headers.get("x-keyzori-server-version")).toBe(version);
+
+	const authSpy = spyOn(context.services.auth, "authenticate");
+	try {
+		const missing = await context.request("/validate", {
+			method: "POST",
+			clientVersion: null,
+			body: { license: licenceCredential },
+		});
+		expect(missing.status).toBe(400);
+		expect(missing.headers.get("x-keyzori-server-version")).toBe(version);
+		expect(await missing.json()).toMatchObject({
+			ok: false,
+			data: null,
+			error: { code: "CLIENT_VERSION_REQUIRED", retryable: false },
+		});
+
+		const outdated = await context.request("/licenses", {
+			method: "GET",
+			clientVersion: "3.0.0-beta.1",
+		});
+		expect(outdated.status).toBe(426);
+		expect(outdated.headers.get("x-keyzori-server-version")).toBe(version);
+		expect(await outdated.json()).toMatchObject({
+			ok: false,
+			data: null,
+			error: { code: "CLIENT_VERSION_UNSUPPORTED", retryable: false },
+		});
+
+		const ahead = await context.request("/validate", {
+			method: "POST",
+			clientVersion: "3.0.0-beta.99",
+			body: { license: licenceCredential },
+		});
+		expect(ahead.status).toBe(426);
+		expect(await ahead.json()).toMatchObject({
+			ok: false,
+			data: null,
+			error: { code: "CLIENT_VERSION_UNSUPPORTED", retryable: false },
+		});
+		expect(authSpy).not.toHaveBeenCalled();
+	} finally {
+		authSpy.mockRestore();
+	}
+
+	// Exempt public and operator routes bypass X-Keyzori-Client-Version.
+	for (const exempt of [
+		{ path: "/live", method: "GET", credential: null },
+		{ path: "/health", method: "GET", credential: null },
+		{ path: "/validate", method: "OPTIONS", credential: null },
+		{ path: "/health/diagnostics", method: "GET", credential: context.master },
+		{ path: "/metrics", method: "GET", credential: context.master },
+	] as const) {
+		const response = await context.request(exempt.path, {
+			method: exempt.method,
+			credential: exempt.credential,
+			clientVersion: null,
+		});
+		expect(
+			response.status,
+			`${exempt.method} ${exempt.path} without client version`,
+		).toBeLessThan(300);
+		expect(response.headers.get("x-keyzori-server-version")).toBe(version);
+	}
+	const headLive = await context.request("/live", {
+		method: "HEAD",
+		credential: null,
+		clientVersion: null,
+	});
+	expect(headLive.status).not.toBe(400);
+	expect(headLive.status).not.toBe(426);
+	expect(headLive.headers.get("x-keyzori-server-version")).toBe(version);
 });

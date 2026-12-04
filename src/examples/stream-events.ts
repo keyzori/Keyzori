@@ -6,6 +6,7 @@ import {
 	activityWatermarkSchema,
 } from "../plugins/activity/model";
 import type { $PublishedEvent } from "../types/webhooks";
+import { version } from "../version";
 
 type Watermark = Static<typeof activityWatermarkSchema>;
 type Batch = {
@@ -25,6 +26,7 @@ export type StagedSnapshot = {
 type Options = {
 	url: string;
 	apiKey: string;
+	clientVersion?: string;
 	loadCursor(signal: AbortSignal): Promise<string | undefined>;
 	/** Refetch serially; atomically commit the results and cursor (CAS previousCursor). */
 	handle(
@@ -97,7 +99,10 @@ async function connection(
 	timeout: number,
 ) {
 	const socket = new WebSocket(options.url, {
-		headers: { authorization: `Bearer ${options.apiKey}` },
+		headers: {
+			authorization: `Bearer ${options.apiKey}`,
+			"x-keyzori-client-version": options.clientVersion ?? version,
+		},
 	});
 	const local = new AbortController();
 	const signal = AbortSignal.any([options.signal, local.signal]);

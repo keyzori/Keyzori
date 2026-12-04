@@ -3,6 +3,7 @@ import { Config } from "../../core/config/Config";
 import { ServerServices } from "../../core/ServerServices";
 import { KeyGenerator } from "../../core/security/KeyGenerator";
 import { createApp } from "../../app";
+import { version } from "../../version";
 
 export class TestHttp {
 	readonly fixture = new TestDatabase();
@@ -51,6 +52,7 @@ export class TestHttp {
 			method?: string;
 			body?: unknown;
 			credential?: string | null;
+			clientVersion?: string | null;
 			headers?: Record<string, string>;
 		} = {},
 	) {
@@ -60,6 +62,11 @@ export class TestHttp {
 				"Authorization",
 				`Bearer ${options.credential ?? this.master}`,
 			);
+		if (
+			options.clientVersion !== null &&
+			!headers.has("X-Keyzori-Client-Version")
+		)
+			headers.set("X-Keyzori-Client-Version", options.clientVersion ?? version);
 		if (options.body !== undefined)
 			headers.set("Content-Type", "application/json");
 		return fetch(new URL(path, this.app.server?.url), {

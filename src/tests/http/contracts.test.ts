@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { TestHttp } from "../fixtures/TestHttp";
+import { version } from "../../version";
 import { checkedJSON } from "../fixtures/Json";
 import { t } from "elysia";
 import { httpModel } from "../../core/http/model";
@@ -229,6 +230,7 @@ test("invalid fields and body types fail without echoing secrets", async () => {
 		headers: {
 			authorization: `Bearer ${context.master}`,
 			"content-type": "text/plain",
+			"x-keyzori-client-version": version,
 		},
 		body: "secret",
 	});
@@ -238,6 +240,7 @@ test("invalid fields and body types fail without echoing secrets", async () => {
 		headers: {
 			authorization: `Bearer ${context.master}`,
 			"content-type": "application/json",
+			"x-keyzori-client-version": version,
 		},
 		body: JSON.stringify({ license: "x".repeat(1048576) }),
 	});

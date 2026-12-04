@@ -1,6 +1,7 @@
 import { RequestTracker } from "./RequestTracker";
 import { HttpError } from "./HttpError";
 import { InputPolicy } from "./InputPolicy";
+import { ClientVersionPolicy } from "./ClientVersionPolicy";
 import type { AuthService } from "../auth/AuthService";
 import type { ClientIpResolver } from "./ClientIpResolver";
 import type { RateLimiter } from "./RateLimiter";
@@ -23,6 +24,7 @@ export class RequestService {
 		private readonly peerRequestsPerMinute = 600,
 		private readonly metrics?: Metrics,
 		dependencyCapacity = maxInFlight,
+		private readonly clientVersions = new ClientVersionPolicy(),
 	) {
 		const capacity = Math.min(maxInFlight, dependencyCapacity);
 		const controlReserve = Math.min(8, Math.ceil(capacity / 16), capacity - 1);
@@ -125,10 +127,17 @@ export class RequestService {
 		const limit = validation
 			? settings.validateRequestsPerMinute
 			: settings.adminRequestsPerMinute;
+		const authorization = request.headers.get("authorization");
+		const path = this.tracker.operation(request)?.path;
+		const exempt = path === "/health/diagnostics" || path === "/metrics";
+		if (!exempt && authorization && /^Bearer\s+\S+$/.test(authorization.trim()))
+			this.clientVersions.assertSupported(
+				request.headers.get("x-keyzori-client-version"),
+			);
 		let principal: $Principal;
 		try {
 			principal = await this.auth.authenticate(
-				request.headers.get("authorization"),
+				authorization,
 				context.deadlineAt,
 			);
 		} catch (error) {

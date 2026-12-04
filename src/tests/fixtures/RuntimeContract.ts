@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { RuntimeSocket } from "./RuntimeSocket";
+import { version } from "../../version";
 
 function record(value: unknown): Record<string, unknown> {
 	assert.ok(value && typeof value === "object" && !Array.isArray(value));
@@ -37,6 +38,7 @@ export class RuntimeContract {
 					: {}),
 				...(body === undefined ? {} : { "Content-Type": "application/json" }),
 				"Idempotency-Key": idempotencyKey,
+				"X-Keyzori-Client-Version": version,
 			},
 			body: body === undefined ? undefined : JSON.stringify(body),
 			signal: AbortSignal.timeout(16000),

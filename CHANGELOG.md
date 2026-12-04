@@ -4,7 +4,7 @@
 
 ### Breaking changes
 
-* `POST /validate` now requires `Authorization: Bearer <API or master credential>` with `licenses:validate` and current group authority (`allGroups: true` for ungrouped licences). Existing stored API-key grants do not inherit `licenses:validate` automatically; `licenses:*` expands to include it when saved. Unknown licences and licences outside the caller's groups both return `LICENSE_INVALID` with `license: null`.
+* Authenticated HTTP and WebSocket endpoints (except `/live`, `/health`, `/health/diagnostics`, `/metrics`, and `OPTIONS /validate`) now require an `X-Keyzori-Client-Version` SemVer 2.0 header within `KZ_MAX_CLIENT_VERSION_LAG` (default `2`, range `0..100`) of the running server version. Missing or malformed headers return HTTP 400 (`CLIENT_VERSION_REQUIRED`); outdated, ahead, or incompatible major versions return HTTP 426 (`CLIENT_VERSION_UNSUPPORTED`) before database authentication runs. Responses include `X-Keyzori-Server-Version`.
 
 ## [3.0.0-beta.4](https://github.com/keyzori/Keyzori/compare/v3.0.0-beta.3...v3.0.0-beta.4) (2026-12-04)
 

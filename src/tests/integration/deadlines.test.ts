@@ -8,6 +8,7 @@ import { receipts } from "../../core/database/schema/receipts";
 import { users } from "../../core/database/schema/users";
 import { RequestService } from "../../core/http/RequestService";
 import { RequestTracker } from "../../core/http/RequestTracker";
+import { version } from "../../version";
 import { RateLimiter } from "../../core/http/RateLimiter";
 import { KeyGenerator } from "../../core/security/KeyGenerator";
 import { SecretHasher } from "../../core/security/SecretHasher";
@@ -265,7 +266,10 @@ describe("request deadline propagation", () => {
 			tracker,
 		);
 		const request = new Request("http://127.0.0.1/users", {
-			headers: { authorization: `Bearer ${context.master}` },
+			headers: {
+				authorization: `Bearer ${context.master}`,
+				"x-keyzori-client-version": version,
+			},
 		});
 		const tracked = tracker.begin(request);
 		const operation = await requests.authorize(
