@@ -22,7 +22,7 @@ test("serve refuses the fixture administrator with the typed schema-phase error 
 	const master = new KeyGenerator().master();
 	try {
 		const child = Bun.spawn(
-			[process.execPath, "--no-env-file", "src/apps/server/main.ts", "serve"],
+			[process.execPath, "--no-env-file", "src/main.ts", "serve"],
 			{
 				env: {
 					PATH: Bun.env.PATH,

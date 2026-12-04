@@ -1,0 +1,60 @@
+{
+	"$schema": "https://docs.renovatebot.com/renovate-schema.json",
+	"extends": ["config:best-practices"],
+	"timezone": "Australia/Sydney",
+	"baseBranchPatterns": ["$default"],
+	"ignorePaths": [
+		"**/node_modules/**",
+		"**/bower_components/**",
+		".cache/**",
+		"dist/**"
+	],
+	"reviewers": ["sortasly"],
+	"labels": ["dependencies", "renovate"],
+	"prBodyTemplate": "{{{header}}}{{{table}}}{{{warnings}}}{{{notes}}}{{{changelogs}}}{{{controls}}}",
+	"prCreation": "immediate",
+	"automerge": false,
+	"ignoreUnstable": true,
+	"lockFileMaintenance": { "enabled": true },
+	"vulnerabilityAlerts": {
+		"assignees": ["sortasly"],
+		"labels": ["dependencies", "renovate", "security"]
+	},
+	"packageRules": [
+		{
+			"description": "Allow all dependency updates immediately after release",
+			"matchPackageNames": ["*"],
+			"minimumReleaseAge": null
+		},
+		{
+			"description": "Group non-major Bun dependency updates",
+			"matchManagers": ["bun"],
+			"matchUpdateTypes": ["minor", "patch"],
+			"groupName": "Bun dependencies",
+			"addLabels": ["bun"]
+		},
+		{
+			"description": "Group non-major GitHub Actions updates",
+			"matchManagers": ["github-actions"],
+			"matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
+			"groupName": "GitHub Actions",
+			"addLabels": ["github-actions"]
+		},
+		{
+			"description": "Keep Bun runtime, types, CI and image versions together",
+			"matchPackageNames": ["bun", "oven-sh/bun", "@types/bun", "oven/bun"],
+			"groupName": "Bun runtime",
+			"addLabels": ["bun"]
+		},
+		{
+			"description": "Review the pinned canary package and runtime revision together manually",
+			"matchPackageNames": ["bun", "oven-sh/bun"],
+			"enabled": false
+		},
+		{
+			"description": "Highlight major updates for manual review",
+			"matchUpdateTypes": ["major"],
+			"addLabels": ["major-update"]
+		}
+	]
+}

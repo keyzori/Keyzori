@@ -80,7 +80,7 @@ export class TestDatabase {
 			});
 			this.roles = roles;
 			const script = await Bun.file(
-				new URL("../../../../../deploy/postgres/01-roles.sh", import.meta.url),
+				new URL("../../../deploy/postgres/01-roles.sh", import.meta.url),
 			).text();
 			const provision = script
 				.replaceAll("\r\n", "\n")

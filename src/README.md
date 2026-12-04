@@ -1,10 +1,10 @@
 # Keyzori developer guide
 
-Keyzori manages licence keys for internal developer integrations, including authentication-token validation. Groups organise related keys and control their eligibility. They do not represent application features. There is no Keyzori dashboard.
+Keyzori manages licence keys for internal developer integrations, including authentication-token validation. Groups organise related keys and control their eligibility. They do not represent application features. There is no Keyzori dashboard. `keyzori/Keyzori` is the server repository (`src/`); the official TypeScript SDK lives at [keyzori/sdk](https://github.com/keyzori/sdk) (npm package `keyzori`).
 
 ## Run
 
-Use the exact [Bun pin](../../../CONTRIBUTING.md), PostgreSQL 17+ and Redis. From the repository root, run `bun install --frozen-lockfile`, copy [`.env.example`](../../../.env.example) to `.env`, and generate `KZ_MASTER_KEY` with `bun run master-key`.
+Use the exact [Bun pin](../CONTRIBUTING.md), PostgreSQL 17+ and Redis. From the repository root, run `bun install --frozen-lockfile`, copy [`.env.example`](../.env.example) to `.env`, and generate `KZ_MASTER_KEY` with `bun run master-key`.
 
 For Compose, set `KZ_MASTER_KEY`, `KZ_POSTGRES_PASSWORD`, `KZ_SERVER_DATABASE_PASSWORD`, and `KZ_MIGRATION_DATABASE_PASSWORD`. Use independent random 32-byte values encoded as 64 hexadecimal characters for each database password; Compose inserts them into connection URLs.
 
@@ -49,15 +49,15 @@ The `migrate` job applies SQL using `keyzori_migrator` before the `server` start
 
 Before applying the ordered history index migration, schedule downtime and stop every old Keyzori server replica and background worker that uses the database. The index changes can block reads and writes until the migration commits. With Compose, stop the old `server` service before bringing up the new stack. For a source deployment, run the migration command after stopping the old processes, then start the updated server after it succeeds.
 
-For an externally managed database, provision separate migrator/runtime roles using [the role setup](../../../deploy/postgres/01-roles.sh) as the privilege contract. For production source execution, supply the environments separately through your process supervisor or secret store:
+For an externally managed database, provision separate migrator/runtime roles using [the role setup](../deploy/postgres/01-roles.sh) as the privilege contract. For production source execution, supply the environments separately through your process supervisor or secret store:
 
 ```sh
 # Migration job: KZ_MIGRATION_DATABASE_URL for this database.
-bun --no-env-file src/apps/server/main.ts migrate
+bun --no-env-file src/main.ts migrate
 
 # Server: KZ_DATABASE_URL (restricted role), KZ_REDIS_URL, KZ_MASTER_KEY
 # and applicable runtime settings. Do not give it migrator or bootstrap secrets.
-bun --no-env-file src/apps/server/main.ts serve
+bun --no-env-file src/main.ts serve
 ```
 
 The migration command needs only database configuration. `KZ_MIGRATION_DATABASE_URL` selects its credential; for `migrate` only, `KZ_DATABASE_URL` is a fallback. `prepare-restore` requires the explicit migrator URL and checks authority before writing. Serving verifies history, effective runtime privileges and the publication checkpoint. It refuses incompatible state without migrating, resetting or repairing it. `bun run dev` runs source with automatic restarts.
@@ -92,7 +92,7 @@ The migration command needs only database configuration. `KZ_MIGRATION_DATABASE_
 | `KZ_MAINTENANCE_RETRY_BASE_MS`       | Failed-record retry base, default 60000 ms, range 1–86400000.                                                                                                                                         |
 | `KZ_MAINTENANCE_RETRY_MAX_MS`        | Failed-record retry cap, default 3600000 ms, range 1–86400000 and at least the base.                                                                                                                  |
 | `KZ_EVENT_RETENTION_DAYS`            | Optional event retention, 1–3650 days; unset/empty retains events indefinitely. Audit and accepted-usage identity have separate indefinite retention.                                                 |
-| `KZ_VERSION`                         | Published image version; the release-specific default is recorded in [compose.yml](../../../compose.yml).                                                                                             |
+| `KZ_VERSION`                         | Published image version; the release-specific default is recorded in [compose.yml](../compose.yml).                                                                                                   |
 | `KZ_IMAGE`                           | Optional full registry image reference, including a digest. Overrides `KZ_VERSION` for both migrator and server.                                                                                      |
 
 Compose has three separate bootstrap password inputs described above. Source runs load `.env` conventionally; the container uses supplied environment only. Never commit credentials or put master/API keys in URLs. A trusted proxy must replace forwarded headers, not append untrusted client claims. Only configured headers from a trusted immediate peer influence the client IP; right-to-left forwarded-chain parsing stops at the first untrusted hop.
@@ -228,7 +228,7 @@ Example monthly counter:
 
 Every increment must be positive. All named increments either commit together or fail together; concurrent requests cannot spend the same remaining capacity. Consumption checks current key eligibility, consumption-start instants and registrations, then atomically records counter changes, audit evidence, an integration event and an accepted-usage receipt. `data` includes the operation ID, timestamp, `replayed`, and per-counter before/after/limit values, stable `counterId`, `definitionRevision`, `resetGeneration`, `periodId` and period bounds. A rejection rolls back due-reset writes and every requested counter together.
 
-Charges for the same licence are serialised across API processes. Public validation reads eligibility and all meters from one committed snapshot. A validation that overlaps a charge can see the preceding balance. A validation started after the charge succeeds sees that increment and any later committed changes.
+Charges for the same licence are serialised across API processes. Validation reads eligibility and all meters from one committed snapshot. A validation that overlaps a charge can see the preceding balance. A validation started after the charge succeeds sees that increment and any later committed changes.
 
 Reuse the same idempotency key and identical body when retrying. Consumption deduplicates permanently by `(licenseId, API-principal ID, idempotency key)` while its accepted-usage ledger is retained. Counter resets and credential rotation do not erase that identity. Changed input conflicts. Current authentication, permissions and key eligibility are still checked on replay, so an earlier acceptance does not grant future authority. Use a different identity for a genuinely new operation. `GET /usage/operations/:id` retrieves accepted historical evidence using `usage:read` and current authority over its retained group context, including after the licence is deleted. If a response was lost, `GET /usage/operations?licenseId=<id>` with the original `Idempotency-Key` looks up the caller's original accepted operation without attempting consumption again.
 
@@ -307,7 +307,7 @@ Terminate remote traffic with HTTPS. Keep master/API credentials on trusted back
 After restoring PostgreSQL from backup, keep all server replicas stopped and restore the matching webhook encryption material and database role grants. In a separate operator environment, set `KZ_MIGRATION_DATABASE_URL` explicitly to the restored database and prepare it before starting a replica:
 
 ```sh
-bun --no-env-file src/apps/server/main.ts prepare-restore --confirm-restored-database
+bun --no-env-file src/main.ts prepare-restore --confirm-restored-database
 ```
 
 The offline command verifies exact schema history, atomically changes the event epoch, disables webhook endpoints, cancels unfinished delivery/attempt state with unknown-outcome evidence, and records an audit entry. It does not run during ordinary startup. After starting the service, re-synchronize clients through `/events/watermark`, review current endpoint authority and receiver deduplication, and deliberately enable/recover/replay the appropriate webhook work. Enabling an endpoint does not automatically replay the interval while it was disabled. Restoring an old backup cannot undo side effects already processed by receivers.
@@ -318,4 +318,4 @@ Shutdown stops admission and new work, closes streams with a reconnect signal, c
 
 Use `bun doctor`, `bun check --types`, native `bun lint`, native `bun fmt <paths>` and focused `bun run test <paths>`. `bun run format:check` checks formatting without writing; lint fixes are a separate `bun lint --fix <paths>` operation. Configure both native tools in `bunfig.toml`, with indentation supplied by `.editorconfig`. `bun check` includes lint and formatting checks and needs Docker; `bun run db:check` compares fresh generated SQL with committed migrations in isolated databases. Runtime checks are `bun run smoke:source`, `bun run smoke:container` and `bun run smoke:compose`. Follow active approval/validation limits. These commands describe coverage to run, not an assertion that the current checkout passed.
 
-The [CI workflow](../../../.github/workflows/server.yml) targets Linux AMD64/ARM64. The pinned Windows Bun runtime forcibly terminates a child sent `SIGTERM`, so Windows source smoke verifies bounded termination rather than graceful signal handling. Linux source/container smoke requires WebSocket restart notification and a clean drain. Other operating-system runtime behavior is not established by type checks. `v3` pushes run checks only. [Release policy](../../../.github/RELEASE_POLICY.md) uses versioned source/container releases without automatic latest promotion.
+The [CI workflow](../.github/workflows/server.yml) targets Linux AMD64/ARM64. The pinned Windows Bun runtime forcibly terminates a child sent `SIGTERM`, so Windows source smoke verifies bounded termination rather than graceful signal handling. Linux source/container smoke requires WebSocket restart notification and a clean drain. Other operating-system runtime behavior is not established by type checks. `v3` pushes run checks only. [Release policy](../.github/RELEASE_POLICY.md) uses versioned source/container releases without automatic latest promotion.

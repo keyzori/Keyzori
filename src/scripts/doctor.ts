@@ -58,7 +58,7 @@ export async function verifyInstalledDependencies(
 
 /** Checks the selected runtime without installing or changing it. */
 export async function doctor() {
-	const root = resolve(import.meta.dir, "../../../..");
+	const root = resolve(import.meta.dir, "../..");
 	const expected = (
 		await Bun.file(resolve(root, ".bun-revision")).text()
 	).trim();

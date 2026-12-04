@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { imageProvenance } from "../../scripts/image-provenance";
-import { requirePrefix } from "../../../../../.github/scripts/migration-prefix";
+import { requirePrefix } from "../../../.github/scripts/migration-prefix";
 import {
 	manifest,
 	promote,
 	readCheckpoint,
 	recordCheckpoint,
-} from "../../../../../.github/scripts/release-images";
+} from "../../../.github/scripts/release-images";
 
 function object(value: unknown): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value))
@@ -191,4 +191,51 @@ test("a recorded release recovers partial promotion without replacing either tes
 		promote(registry, { ...recorded, amd64: arm.digest, arm64: amd.digest }),
 	).rejects.toThrow("Conflicting tested digest");
 	expect(writes).toHaveLength(2);
+});
+
+test("publish notifies keyzori/sdk non-blockingly when RELEASE_TOKEN is configured", async () => {
+	const workflow = object(
+		Bun.YAML.parse(await Bun.file(".github/workflows/release.yml").text()),
+	);
+	const steps = object(object(workflow.jobs).publish).steps;
+	if (!Array.isArray(steps)) throw new Error("Publish steps missing");
+	const dispatch = steps
+		.map(object)
+		.find((entry) => entry.name === "Notify TypeScript SDK of server release");
+	if (!dispatch) throw new Error("SDK dispatch step missing");
+	expect(dispatch["continue-on-error"]).toBe(true);
+	const script = object(dispatch.with).script;
+	if (typeof script !== "string")
+		throw new Error("SDK dispatch script missing");
+
+	const calls: Array<{ url: string; init: Record<string, unknown> }> = [];
+	const notices: string[] = [];
+	const run = async (env: Record<string, string | undefined>, status = 204) =>
+		runInNewContext(`(async () => { ${script} })()`, {
+			process: { env },
+			core: { notice: (message: string) => notices.push(message) },
+			fetch: async (url: string, init: Record<string, unknown>) => {
+				calls.push({ url, init });
+				return {
+					ok: status >= 200 && status < 300,
+					status,
+					text: async () => "error",
+				};
+			},
+		});
+
+	await run({ RELEASE_TAG: "v3.0.0-beta.4" });
+	expect(calls).toHaveLength(0);
+	expect(notices).toHaveLength(1);
+
+	await run({ RELEASE_TOKEN: "secret-token", RELEASE_TAG: "v3.0.0-beta.4" });
+	expect(calls).toHaveLength(1);
+	expect(calls[0]?.url).toBe(
+		"https://api.github.com/repos/keyzori/sdk/dispatches",
+	);
+	expect(calls[0]?.init.method).toBe("POST");
+	expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
+		event_type: "server-release",
+		client_payload: { tag: "v3.0.0-beta.4" },
+	});
 });

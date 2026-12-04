@@ -81,7 +81,7 @@ try {
 	const config = join(temporary, "drizzle.config.ts");
 	await Bun.write(
 		config,
-		`export default { dialect: "postgresql", schema: "./src/apps/server/core/database/schema/*.ts", out: ${JSON.stringify(output)} };\n`,
+		`export default { dialect: "postgresql", schema: "./src/core/database/schema/*.ts", out: ${JSON.stringify(output)} };\n`,
 	);
 	await command(
 		[

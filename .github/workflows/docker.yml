@@ -88,7 +88,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Build source runtime once
         run: |
-          # A recovery run can build a release from before the server moved.
+          # A recovery run can build a release from either server directory layout.
           dockerfile="$(docker compose -f compose.build.yml config --format json | jq -er '.services.migrate.build.dockerfile')"
           docker build --load --provenance=false --sbom=false -f "$dockerfile" -t keyzori-server:test \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \

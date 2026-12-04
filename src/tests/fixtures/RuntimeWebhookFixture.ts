@@ -128,7 +128,7 @@ export class RuntimeWebhookFixture {
 				"--mount",
 				`type=bind,source=${this.directory},target=/fixture,readonly`,
 				"--mount",
-				`type=bind,source=${resolve("src/apps/server/tests/fixtures/runtime-webhook-receiver.ts")},target=/receiver.ts,readonly`,
+				`type=bind,source=${resolve("src/tests/fixtures/runtime-webhook-receiver.ts")},target=/receiver.ts,readonly`,
 				"--entrypoint",
 				"bun",
 				"oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4",

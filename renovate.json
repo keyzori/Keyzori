@@ -1,8 +1,6 @@
 {
 	"$schema": "https://docs.renovatebot.com/renovate-schema.json",
-	"extends": ["config:best-practices"],
-	"timezone": "Australia/Sydney",
-	"baseBranchPatterns": ["$default"],
+	"extends": ["github>keyzori/Keyzori//.github/renovate/shared"],
 	"enabledManagers": [
 		"bun",
 		"bun-version",
@@ -11,23 +9,10 @@
 		"docker-compose",
 		"custom.regex"
 	],
-	"ignorePaths": [
-		"**/node_modules/**",
-		"**/bower_components/**",
-		".cache/**",
-		"dist/**"
-	],
-	"reviewers": ["lilsnibbi"],
-	"labels": ["dependencies", "renovate"],
-	"prBodyTemplate": "{{{header}}}{{{table}}}{{{warnings}}}{{{notes}}}{{{changelogs}}}{{{controls}}}",
-	"prCreation": "immediate",
-	"automerge": false,
-	"ignoreUnstable": true,
-	"lockFileMaintenance": { "enabled": true },
 	"customManagers": [
 		{
 			"customType": "regex",
-			"managerFilePatterns": ["src/apps/server/scripts/test-services.ts"],
+			"managerFilePatterns": ["src/scripts/test-services.ts"],
 			"matchStrings": [
 				"\"(?<depName>postgres|redis):(?<currentValue>[0-9]+\\.[0-9]+(?:\\.[0-9]+)?)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\""
 			],
@@ -36,7 +21,7 @@
 		},
 		{
 			"customType": "regex",
-			"managerFilePatterns": ["src/apps/server/tests/fixtures/RuntimeWebhookFixture.ts"],
+			"managerFilePatterns": ["src/tests/fixtures/RuntimeWebhookFixture.ts"],
 			"matchStrings": [
 				"\"(?<depName>oven/bun):(?<currentValue>[^\"@]+)@(?<currentDigest>sha256:[a-f0-9]{64})\""
 			],
@@ -44,30 +29,7 @@
 			"versioningTemplate": "docker"
 		}
 	],
-	"vulnerabilityAlerts": {
-		"assignees": ["lilsnibbi"],
-		"labels": ["dependencies", "renovate", "security"]
-	},
 	"packageRules": [
-		{
-			"description": "Allow all dependency updates immediately after release",
-			"matchPackageNames": ["*"],
-			"minimumReleaseAge": null
-		},
-		{
-			"description": "Group non-major Bun dependency updates",
-			"matchManagers": ["bun"],
-			"matchUpdateTypes": ["minor", "patch"],
-			"groupName": "Bun dependencies",
-			"addLabels": ["bun"]
-		},
-		{
-			"description": "Group non-major GitHub Actions updates",
-			"matchManagers": ["github-actions"],
-			"matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
-			"groupName": "GitHub Actions",
-			"addLabels": ["github-actions"]
-		},
 		{
 			"description": "Pin container digests and review image updates",
 			"matchDatasources": ["docker"],
@@ -79,17 +41,6 @@
 			"matchDatasources": ["docker"],
 			"matchUpdateTypes": ["minor", "patch", "digest"],
 			"groupName": "Docker images"
-		},
-		{
-			"description": "Keep Bun runtime, types, CI and image versions together",
-			"matchPackageNames": ["bun", "oven-sh/bun", "@types/bun", "oven/bun"],
-			"groupName": "Bun runtime",
-			"addLabels": ["bun"]
-		},
-		{
-			"description": "Review the pinned canary package and runtime revision together manually",
-			"matchPackageNames": ["bun", "oven-sh/bun"],
-			"enabled": false
 		},
 		{
 			"description": "Review Elysia and its schema peers together",
@@ -119,11 +70,6 @@
 			"ignoreUnstable": false,
 			"respectLatest": false,
 			"rangeStrategy": "pin"
-		},
-		{
-			"description": "Highlight major updates for manual review",
-			"matchUpdateTypes": ["major"],
-			"addLabels": ["major-update"]
 		}
 	]
 }

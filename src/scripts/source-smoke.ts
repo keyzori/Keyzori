@@ -44,20 +44,17 @@ try {
 	await tls?.prepare();
 	if (tls) Object.assign(env, { NODE_EXTRA_CA_CERTS: tls.certificate });
 	const { runtimeUrl, migrationUrl } = await fixture.startWithRoles();
-	await command(
-		[process.execPath, "--no-env-file", "src/apps/server/main.ts", "migrate"],
-		{
-			env: {
-				PATH: env.PATH,
-				SystemRoot: env.SystemRoot,
-				KZ_MIGRATION_DATABASE_URL: migrationUrl,
-			},
-			signal: cancellation.signal,
+	await command([process.execPath, "--no-env-file", "src/main.ts", "migrate"], {
+		env: {
+			PATH: env.PATH,
+			SystemRoot: env.SystemRoot,
+			KZ_MIGRATION_DATABASE_URL: migrationUrl,
 		},
-	);
+		signal: cancellation.signal,
+	});
 	cancellation.signal.throwIfAborted();
 	child = Bun.spawn(
-		[process.execPath, "--no-env-file", "src/apps/server/main.ts", "serve"],
+		[process.execPath, "--no-env-file", "src/main.ts", "serve"],
 		{
 			env: { ...env, KZ_DATABASE_URL: runtimeUrl },
 			stdout: "ignore",

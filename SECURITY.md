@@ -17,4 +17,4 @@ Do not access data you do not own, disrupt running services, or publish details 
 
 ## Deployment responsibility
 
-Keyzori is self-hosted. Operators are responsible for HTTPS, protecting secrets, updates and database backups. See the [server guide](src/apps/server/README.md).
+Keyzori is self-hosted. Operators are responsible for HTTPS, protecting secrets, updates and database backups. See the [server guide](src/README.md).

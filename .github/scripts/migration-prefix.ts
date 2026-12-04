@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 
-const directory = "src/apps/server/core/database/migrations";
-const previousDirectory = "src/core/database/migrations";
+const directory = "src/core/database/migrations";
+const legacyDirectory = "src/apps/server/core/database/migrations";
 function git(...args: string[]) {
 	const command = Bun.spawnSync(["git", ...args], { timeout: 15000 });
 	if (command.exitCode !== 0)
@@ -57,10 +57,10 @@ if (import.meta.main) {
 		if (typeof manifest.version !== "string")
 			throw new Error("Invalid base manifest");
 		if (/^3\./.test(manifest.version)) {
-			// The accepted revision can predate the server directory move.
+			// The accepted revision can come from the earlier monorepo server path.
 			const baseDirectory = git("ls-tree", "-d", base, "--", directory)
 				? directory
-				: previousDirectory;
+				: legacyDirectory;
 			accepted = trees(base, baseDirectory);
 			assert.ok(accepted.length, "Trusted v3 base has no migration history");
 		} else {

@@ -29,19 +29,16 @@ export async function imageProvenance(
 	)
 		throw new Error("Missing immutable image provenance inputs");
 	const files = await Promise.all(
-		[
-			"bun.lock",
-			"src/apps/server/Dockerfile",
-			".bun-version",
-			".bun-revision",
-		].map(async (path) => ({
-			uri: `${server}/${repository}/blob/${source}/${path}`,
-			digest: {
-				sha256: new Bun.CryptoHasher("sha256")
-					.update(await Bun.file(path).arrayBuffer())
-					.digest("hex"),
-			},
-		})),
+		["bun.lock", "src/Dockerfile", ".bun-version", ".bun-revision"].map(
+			async (path) => ({
+				uri: `${server}/${repository}/blob/${source}/${path}`,
+				digest: {
+					sha256: new Bun.CryptoHasher("sha256")
+						.update(await Bun.file(path).arrayBuffer())
+						.digest("hex"),
+				},
+			}),
+		),
 	);
 	return {
 		buildDefinition: {

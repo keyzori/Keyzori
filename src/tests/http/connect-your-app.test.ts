@@ -11,11 +11,7 @@ test("the standalone app grants, denies and reports an outage with distinct exit
 	let apiKey = "";
 	const check = (licence: string) =>
 		command(
-			[
-				process.execPath,
-				"--no-env-file",
-				"src/apps/server/examples/check-licence.mjs",
-			],
+			[process.execPath, "--no-env-file", "src/examples/check-licence.mjs"],
 			{
 				env: {
 					...Bun.env,

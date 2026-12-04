@@ -9,17 +9,14 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 test("offline OpenAPI preserves registry authority, mandatory idempotency and exact collection query bounds", async () => {
-	await command(
-		[process.execPath, "--no-env-file", "src/apps/server/scripts/openapi.ts"],
-		{
-			env: {
-				...Bun.env,
-				KZ_DATABASE_URL: "invalid",
-				KZ_REDIS_URL: "invalid",
-				KZ_MASTER_KEY: "invalid",
-			},
+	await command([process.execPath, "--no-env-file", "src/scripts/openapi.ts"], {
+		env: {
+			...Bun.env,
+			KZ_DATABASE_URL: "invalid",
+			KZ_REDIS_URL: "invalid",
+			KZ_MASTER_KEY: "invalid",
 		},
-	);
+	});
 	const specification = object(
 		await Bun.file("dist/server/openapi.json").json(),
 	);

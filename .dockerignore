@@ -6,8 +6,8 @@
 !bunfig.toml
 !tsconfig.json
 !LICENSE
-!src/apps/server/**
-!src/packages/**
+!src/
+!src/**
 **/tests
 **/node_modules
 **/.env

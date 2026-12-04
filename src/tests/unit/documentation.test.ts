@@ -2,13 +2,11 @@ import { expect, test } from "bun:test";
 import { stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
-const root = resolve(import.meta.dir, "../../../../..");
+const root = resolve(import.meta.dir, "../../..");
 
 test("The server deployment guide names every required Compose input", async () => {
 	const compose = await Bun.file(resolve(root, "compose.yml")).text();
-	const guide = await Bun.file(
-		resolve(root, "src/apps/server/README.md"),
-	).text();
+	const guide = await Bun.file(resolve(root, "src/README.md")).text();
 	const run = guide.split(/^## Run\r?$/m)[1]?.split(/^## /m)[0] ?? "";
 	const required = new Set(
 		Array.from(
@@ -24,7 +22,7 @@ test("The server deployment guide names every required Compose input", async () 
 
 test("local README links resolve", async () => {
 	const missing: string[] = [];
-	for (const source of ["README.md", "src/apps/server/README.md"]) {
+	for (const source of ["README.md", "src/README.md"]) {
 		const path = resolve(root, source);
 		const content = await Bun.file(path).text();
 		const links = Array.from(content.matchAll(/\[[^\]]*\]\(([^\s)]+)\)/g));
