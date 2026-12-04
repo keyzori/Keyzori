@@ -982,6 +982,7 @@ test("contended validation observes mid-wait group/scope revocation and group mo
 			context.fixture.waitForBlockedQuery('%from "licenses"%for share%'),
 			holderCall,
 		);
+		void holderCall.catch(() => undefined);
 		groupRevokedCall = context.validation.validate(
 			{ license: licA.credential },
 			groupRevoked.operation(Date.now() + 5000),
@@ -990,6 +991,9 @@ test("contended validation observes mid-wait group/scope revocation and group mo
 			{ license: licA.credential },
 			scopeRevoked.operation(Date.now() + 5000),
 		);
+		// Attach rejection handlers immediately so concurrent rejections before await cannot trigger unhandledRejection.
+		void groupRevokedCall.catch(() => undefined);
+		void scopeRevokedCall.catch(() => undefined);
 
 		// Revoke group and scope on the queued principals before the licence lock releases.
 		await context.apiKeys.update(

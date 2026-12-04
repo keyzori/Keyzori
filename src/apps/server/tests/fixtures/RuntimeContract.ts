@@ -341,6 +341,7 @@ export class RuntimeContract {
 			(await this.data(`/usage/operations/${accepted.id}`)).historical,
 			true,
 		);
+		await this.envelope("/api-keys/enable", "POST", { ids: [key.id] });
 		const scopedInvalid = await this.data(
 			"/validate",
 			"POST",
