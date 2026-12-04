@@ -128,9 +128,10 @@ export class RequestService {
 			? settings.validateRequestsPerMinute
 			: settings.adminRequestsPerMinute;
 		const authorization = request.headers.get("authorization");
+		const bearerCredential = authorization?.match(/^Bearer ([^\r\n]+)$/i)?.[1];
 		const path = this.tracker.operation(request)?.path;
 		const exempt = path === "/health/diagnostics" || path === "/metrics";
-		if (!exempt && authorization && /^Bearer\s+\S+$/.test(authorization.trim()))
+		if (!exempt && bearerCredential && bearerCredential.length <= 4096)
 			this.clientVersions.assertSupported(
 				request.headers.get("x-keyzori-client-version"),
 			);

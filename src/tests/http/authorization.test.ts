@@ -455,6 +455,32 @@ test("non-exempt routes enforce X-Keyzori-Client-Version before database auth wh
 			data: null,
 			error: { code: "CLIENT_VERSION_UNSUPPORTED", retryable: false },
 		});
+
+		const lowercaseMissing = await context.request("/licenses", {
+			method: "GET",
+			credential: null,
+			clientVersion: null,
+			headers: { Authorization: `bearer ${context.master}` },
+		});
+		expect(lowercaseMissing.status).toBe(400);
+		expect(await lowercaseMissing.json()).toMatchObject({
+			ok: false,
+			data: null,
+			error: { code: "CLIENT_VERSION_REQUIRED", retryable: false },
+		});
+
+		const lowercaseOutdated = await context.request("/licenses", {
+			method: "GET",
+			credential: null,
+			clientVersion: "3.0.0-beta.1",
+			headers: { Authorization: `bearer ${context.master}` },
+		});
+		expect(lowercaseOutdated.status).toBe(426);
+		expect(await lowercaseOutdated.json()).toMatchObject({
+			ok: false,
+			data: null,
+			error: { code: "CLIENT_VERSION_UNSUPPORTED", retryable: false },
+		});
 		expect(authSpy).not.toHaveBeenCalled();
 	} finally {
 		authSpy.mockRestore();
