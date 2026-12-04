@@ -213,3 +213,32 @@ jobs:
             if (published.draft)
               throw new Error('GitHub did not publish the release');
             await core.summary.addLink('Published release', published.html_url).write();
+      - name: Notify TypeScript SDK of server release
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        with:
+          script: |
+            const token = process.env.RELEASE_TOKEN;
+            const tag = process.env.RELEASE_TAG;
+            if (!token || !tag) {
+              core.notice('Skipping SDK release dispatch because RELEASE_TOKEN or RELEASE_TAG is unset');
+              return;
+            }
+            const response = await fetch('https://api.github.com/repos/keyzori/sdk/dispatches', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/vnd.github+json',
+                'Content-Type': 'application/json',
+                'X-GitHub-Api-Version': '2022-11-28',
+              },
+              body: JSON.stringify({
+                event_type: 'server-release',
+                client_payload: { tag },
+              }),
+            });
+            if (!response.ok)
+              throw new Error(`SDK release dispatch failed with HTTP ${response.status}: ${await response.text()}`);

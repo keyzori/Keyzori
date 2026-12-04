@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Breaking changes
+
+* `POST /validate` now requires `Authorization: Bearer <API or master credential>` with `licenses:validate` and current group authority (`allGroups: true` for ungrouped licences). Existing stored API-key grants do not inherit `licenses:validate` automatically; `licenses:*` expands to include it when saved. Unknown licences and licences outside the caller's groups both return `LICENSE_INVALID` with `license: null`.
+
 ## [3.0.0-beta.3](https://github.com/keyzori/Keyzori/compare/v3.0.0-beta.2...v3.0.0-beta.3) (2026-12-02)
 
 

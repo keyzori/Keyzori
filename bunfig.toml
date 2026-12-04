@@ -20,7 +20,7 @@ ignorePatterns = [
   "node_modules/",
   "dist/",
   ".cache/",
-  "src/apps/server/core/database/migrations/",
+  "src/core/database/migrations/",
   # Release Please owns these generated files.
   "CHANGELOG.md",
   ".release-please-manifest.json",

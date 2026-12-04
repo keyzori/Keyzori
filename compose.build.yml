@@ -5,7 +5,7 @@ services:
     pull_policy: never
     build:
       context: .
-      dockerfile: src/apps/server/Dockerfile
+      dockerfile: src/Dockerfile
   server:
     image: keyzori-server:local
     pull_policy: never

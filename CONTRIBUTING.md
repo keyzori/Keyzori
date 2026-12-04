@@ -1,6 +1,6 @@
 # Contributing
 
-Application code lives under `src/apps/`. The server is in `src/apps/server/`, with `sdk/` and `dashboard/` reserved alongside it. Packages shared between apps belong in `src/packages/`. Run the commands below from the repository root.
+`keyzori/Keyzori` is the server repository, with source under `src/`. The official TypeScript SDK lives at [keyzori/sdk](https://github.com/keyzori/sdk) (npm package `keyzori`).
 
 Keyzori runs directly from TypeScript using Bun. Use the exact runtime from `.bun-version` and `.bun-revision`; dependency versions remain locked, including the Elysia 2 release candidate and Drizzle 1 release candidate.
 
@@ -18,7 +18,7 @@ To select the pinned executable in a separate prefix, follow [the CI bootstrap](
 
 `bun check --types` is a narrow diagnostic and does not start external services. It deliberately remains available when diagnosing a runtime mismatch; report the actual revision with results. `bun check` requires the pin and runs types, native lint/format checks, schema verification and all tests.
 
-Set up the environment using the [server guide](src/apps/server/README.md). Direct Bun development loads the local `.env` conventionally. In production, launch Bun with `--no-env-file` and inject distinct command environments: only `KZ_MIGRATION_DATABASE_URL` for the offline migrator, and only runtime settings/credentials for the server. Keep the migrator secret unreadable to the serving identity. The image already disables implicit environment files. Generate the environment master credential with `bun run master-key`.
+Set up the environment using the [server guide](src/README.md). Direct Bun development loads the local `.env` conventionally. In production, launch Bun with `--no-env-file` and inject distinct command environments: only `KZ_MIGRATION_DATABASE_URL` for the offline migrator, and only runtime settings/credentials for the server. Keep the migrator secret unreadable to the serving identity. The image already disables implicit environment files. Generate the environment master credential with `bun run master-key`.
 
 ## Database and testing
 
