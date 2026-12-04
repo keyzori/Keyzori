@@ -6,6 +6,23 @@
 
 * `POST /validate` now requires `Authorization: Bearer <API or master credential>` with `licenses:validate` and current group authority (`allGroups: true` for ungrouped licences). Existing stored API-key grants do not inherit `licenses:validate` automatically; `licenses:*` expands to include it when saved. Unknown licences and licences outside the caller's groups both return `LICENSE_INVALID` with `license: null`.
 
+## [3.0.0-beta.4](https://github.com/keyzori/Keyzori/compare/v3.0.0-beta.3...v3.0.0-beta.4) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **validate:** require bearer auth and restore flat src/ server layout ([#151](https://github.com/keyzori/Keyzori/issues/151))
+
+### Features
+
+* **validate:** require bearer auth and restore flat src/ server layout ([#151](https://github.com/keyzori/Keyzori/issues/151)) ([1b1c8f7](https://github.com/keyzori/Keyzori/commit/1b1c8f745fdd73da7f3f01a14a947087e71cc716))
+
+
+### Bug Fixes
+
+* **ci:** grant Docker release jobs access to drafts ([103cd8d](https://github.com/keyzori/Keyzori/commit/103cd8d4bdcf3dcdd589d627ac8cced719826814))
+* **ci:** separate standard provenance from image source attestation ([a524051](https://github.com/keyzori/Keyzori/commit/a524051cc7033d1c71a9d7aff96aca2afb9c397c))
+
 ## [3.0.0-beta.3](https://github.com/keyzori/Keyzori/compare/v3.0.0-beta.2...v3.0.0-beta.3) (2026-12-02)
 
 
