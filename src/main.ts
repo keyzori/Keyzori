@@ -5,8 +5,44 @@ import { version } from "./version";
 import { Logger } from "./core/observability/Logger";
 import { healthBudgets } from "./plugins/health/budgets";
 
+async function runDatabaseCommand(
+	command: "migrate" | "prepare-restore",
+	config: ReturnType<typeof Config.database>,
+) {
+	const { Database } = await import("./core/database/Database");
+	const database = new Database(config.databaseUrl, config.poolSize);
+	try {
+		if (command === "migrate") {
+			const { MigrationService } =
+				await import("./core/database/MigrationService");
+			await new MigrationService(database).run();
+		} else {
+			const { RestoreService } = await import("./core/database/RestoreService");
+			console.log(
+				JSON.stringify({
+					event: "restore.prepared",
+					...(await new RestoreService(database).prepare()),
+				}),
+			);
+		}
+	} catch (error) {
+		await database.close().catch((cleanup: unknown) => {
+			console.error(
+				JSON.stringify({
+					event: "command.cleanup.failed",
+					phase: command === "migrate" ? "migration" : "restore",
+					cause: Logger.cause(cleanup),
+				}),
+			);
+		});
+		throw error;
+	}
+	await database.close();
+}
+
 async function run() {
 	const command = Bun.argv[2] ?? "serve";
+	const serving = command === "serve" || command === "migrate-and-serve";
 	let phase = "configuration";
 	let signalled = false;
 	try {
@@ -32,42 +68,20 @@ async function run() {
 				Bun.env,
 				command === "prepare-restore" ? "restore" : true,
 			);
-			const { Database } = await import("./core/database/Database");
-			const { MigrationService } =
-				await import("./core/database/MigrationService");
-			const database = new Database(config.databaseUrl, config.poolSize);
-			try {
-				if (command === "migrate") {
-					phase = "migration";
-					await new MigrationService(database).run();
-				} else {
-					phase = "restore";
-					const { RestoreService } =
-						await import("./core/database/RestoreService");
-					console.log(
-						JSON.stringify({
-							event: "restore.prepared",
-							...(await new RestoreService(database).prepare()),
-						}),
-					);
-				}
-			} catch (error) {
-				await database.close().catch((cleanup: unknown) => {
-					console.error(
-						JSON.stringify({
-							event: "command.cleanup.failed",
-							phase,
-							cause: Logger.cause(cleanup),
-						}),
-					);
-				});
-				throw error;
+			phase = command === "migrate" ? "migration" : "restore";
+			await runDatabaseCommand(command, config);
+		} else if (serving) {
+			const config = new Config();
+			if (command === "migrate-and-serve") {
+				const migration = Config.database(Bun.env, "startup");
+				delete Bun.env.KZ_MIGRATION_DATABASE_URL;
+				phase = "migration";
+				await runDatabaseCommand("migrate", migration);
+				console.log(JSON.stringify({ event: "migration.completed" }));
 			}
-			await database.close();
-		} else if (command === "serve") {
 			const { ServerLifecycle, ShutdownError } =
 				await import("./core/ServerLifecycle");
-			const lifecycle = new ServerLifecycle(new Config());
+			const lifecycle = new ServerLifecycle(config);
 			const shutdown = () => {
 				if (signalled) return;
 				signalled = true;
@@ -107,6 +121,7 @@ async function run() {
 					"master-key",
 					"healthcheck",
 					"migrate",
+					"migrate-and-serve",
 					"prepare-restore",
 					"serve",
 				].includes(command)
@@ -121,7 +136,7 @@ async function run() {
 			}),
 		);
 		process.exitCode = 1;
-		if (command === "serve") process.exit(1);
+		if (serving) process.exit(1);
 	}
 }
 
