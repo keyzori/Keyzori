@@ -32,7 +32,7 @@ Add regression coverage for changed behavior. Use the smallest relevant checks a
 
 ## Runtime and delivery
 
-`bun run start` serves source; no application executable is built. The Docker image includes the pinned Bun runtime, production dependencies, source, migrations and LICENSE. It runs as UID 65532 with a read-only root filesystem under Compose. An explicit migrator job owns schema changes; the server role has no DDL or migration-history writes. Audit and accepted usage history are append-only to the runtime role.
+`bun run start` serves source; no application executable is built. The Docker image includes the pinned Bun runtime, production dependencies, source, migrations and LICENSE. It runs as UID 65532 with a read-only root filesystem under Compose. Schema changes run under the migrator role via the offline job or the `migrate-and-serve` command. The server role has no DDL or migration-history writes. Audit and accepted usage history are append-only to the runtime role.
 
 Runtime packaging changes require the source/container/Compose smoke checks before qualification. These checks use disposable data and share consumption/replay/rotation, credential secrecy and WebSocket reconnect/authorization/shutdown assertions. Linux source and exact-image checks also run the real signer/dispatcher against an isolated local TLS receiver, including certificate trust, redirects, cancellation and an in-flight shutdown barrier. They require OpenSSL and Linux Docker networking; Windows smoke output identifies this coverage limit. The Compose smoke additionally verifies restricted database privileges, persistence, disabled-key retention and the non-root read-only runtime.
 

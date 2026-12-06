@@ -33,10 +33,11 @@ export class Config {
 	/** Reads only database settings, so migration jobs need no API or Redis secrets. */
 	static database(
 		environment: $Environment = Bun.env,
-		migration: boolean | "restore" = false,
+		migration: boolean | "restore" | "startup" = false,
 	) {
 		const name =
 			migration === "restore" ||
+			migration === "startup" ||
 			(migration && environment.KZ_MIGRATION_DATABASE_URL)
 				? "KZ_MIGRATION_DATABASE_URL"
 				: "KZ_DATABASE_URL";
