@@ -6,6 +6,13 @@
 
 * Authenticated HTTP and WebSocket endpoints (except `/live`, `/health`, `/health/diagnostics`, `/metrics`, and `OPTIONS /validate`) now require an `X-Keyzori-Client-Version` SemVer 2.0 header within `KZ_MAX_CLIENT_VERSION_LAG` (default `2`, range `0..100`) of the running server version. Missing or malformed headers return HTTP 400 (`CLIENT_VERSION_REQUIRED`); outdated, ahead, or incompatible major versions return HTTP 426 (`CLIENT_VERSION_UNSUPPORTED`) before database authentication runs. Responses include `X-Keyzori-Server-Version`.
 
+## [3.0.0-beta.6](https://github.com/keyzori/Keyzori/compare/v3.0.0-beta.5...v3.0.0-beta.6) (2026-12-06)
+
+
+### Features
+
+* **server:** run migrations before serving on startup ([#154](https://github.com/keyzori/Keyzori/issues/154)) ([cafb14a](https://github.com/keyzori/Keyzori/commit/cafb14aa9a37e78bb095f60a187a5eb5833e18b4))
+
 ## [3.0.0-beta.5](https://github.com/keyzori/Keyzori/compare/v3.0.0-beta.4...v3.0.0-beta.5) (2026-12-04)
 
 
