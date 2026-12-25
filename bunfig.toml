@@ -1,14 +1,89 @@
+# ==============================================================================
+# INSTALL
+# ==============================================================================
 [install]
 exact = true
 saveTextLockfile = true
 
+# ==============================================================================
+# TEST
+# ==============================================================================
 [test]
 coverageSkipTestFiles = true
 timeout = 20000
 
+# ==============================================================================
+# LINT
+# ==============================================================================
 [lint]
-ignorePatterns = ["node_modules/", "dist/", ".cache/"]
 
+# --- LINT › Files & Pattern Matching ---
+ignorePatterns = ["node_modules/", "dist/", "src/apps/sdk/dist/", ".cache/"]
+ignore = true
+# ignorePath = ".eslintignore"
+warnIgnored = true
+ext = []
+errorOnUnmatchedPattern = true
+passOnNoPatterns = false
+
+# --- LINT › Type Checking & Globals ---
+typeAware = false
+typeCheck = false
+# tsconfig = "./tsconfig.json"
+inferGlobals = true
+
+# --- LINT › Config Discovery & Plugins ---
+plugins = []
+# config = "./bunfig.toml"
+configLookup = true
+disableNestedConfig = false
+allowUnsupported = false
+nativePluginRules = true
+
+# --- LINT › Execution & Autofix ---
+# threads = 0 # default: one per CPU core
+fixType = []
+
+# --- LINT › Output & Reporting ---
+format = "pretty"
+all = false
+quiet = false
+verbose = false
+silent = false
+
+# --- LINT › Exit Status & Thresholds ---
+# maxWarnings = 0 # default: unlimited (warnings never fail a run)
+denyWarnings = false
+exitOnFatalError = false
+
+# --- LINT › Inline Comments & Suppressions ---
+inlineConfig = true
+reportUnusedDisableDirectives = "warn"
+reportUnusedInlineConfigs = "off"
+# suppressionsLocation = "eslint-suppressions.json"
+passOnUnprunedSuppressions = false
+
+# --- LINT › Rule Tables & Overrides ---
+[lint.categories]
+
+[lint.rules]
+
+[lint.globals]
+
+[lint.settings]
+
+[lint.parserOptions]
+
+# [[lint.overrides]]
+# files = []
+# excludeFiles = []
+# rules = {}
+# globals = {}
+# settings = {}
+
+# ==============================================================================
+# FORMAT
+# ==============================================================================
 [fmt]
 printWidth = 80
 semi = true
@@ -19,8 +94,9 @@ sortPackageJson = false
 ignorePatterns = [
   "node_modules/",
   "dist/",
+  "src/apps/sdk/dist/",
   ".cache/",
-  "src/core/database/migrations/",
+  "src/apps/server/core/database/migrations/",
   # Release Please owns these generated files.
   "CHANGELOG.md",
   ".release-please-manifest.json",

@@ -1,11 +1,8 @@
-# Explicit source build: build once, then run migration and server from that image.
+# Explicit source build: build and run the server from the local checkout.
 services:
-  migrate:
+  server:
     image: keyzori-server:local
     pull_policy: never
     build:
       context: .
-      dockerfile: src/Dockerfile
-  server:
-    image: keyzori-server:local
-    pull_policy: never
+      dockerfile: src/apps/server/Dockerfile

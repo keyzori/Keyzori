@@ -28,6 +28,7 @@ jobs:
       sha: ${{ steps.artifacts.outputs.sha }}
       tag: ${{ steps.artifacts.outputs.tag }}
       release-id: ${{ steps.artifacts.outputs.release-id }}
+      has-sdk: ${{ steps.artifacts.outputs.has-sdk }}
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.event == 'push' &&
@@ -105,6 +106,15 @@ jobs:
                 throw new Error(`Missing release contract file: ${path}`);
               return JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
             };
+            const readOptionalJson = async path => {
+              try {
+                return await readJson(path);
+              } catch (error) {
+                if (error?.status === 404 || error?.response?.status === 404)
+                  return null;
+                throw error;
+              }
+            };
             const contract = await readJson('.github/release-contract.json');
             const manifest = await readJson('package.json');
             if (contract.schemaVersion !== 1 || contract.distribution !== 'keyzori-bun-source-v3' ||
@@ -115,6 +125,10 @@ jobs:
                 contract.container?.sbom !== 'spdx-json' ||
                 contract.container?.provenance !== 'https://slsa.dev/provenance/v1')
               throw new Error('Draft is incompatible with the v3 source/container publication contract');
+            const sdkManifest = await readOptionalJson('src/apps/sdk/package.json');
+            if (sdkManifest !== null &&
+                (sdkManifest.name !== '@keyzori/sdk' || sdkManifest.version !== manifest.version))
+              throw new Error('SDK manifest must be @keyzori/sdk matching the root release version');
             const { data: main } = await github.rest.git.getRef({ ...context.repo, ref: 'heads/main' });
             const { data: ancestry } = await github.rest.repos.compareCommitsWithBasehead({
               ...context.repo, basehead: `${sha}...${main.object.sha}`
@@ -133,6 +147,7 @@ jobs:
             core.setOutput('sha', sha);
             core.setOutput('tag', tag);
             core.setOutput('release-id', release.id);
+            core.setOutput('has-sdk', sdkManifest !== null ? 'true' : 'false');
 
   assets:
     needs: release
@@ -179,8 +194,119 @@ jobs:
       release-tag: ${{ needs.release.outputs.tag }}
       release-id: ${{ needs.release.outputs.release-id }}
 
-  publish:
+  npm:
     needs: [release, assets, docker]
+    if: "!cancelled() && needs.release.outputs.tag != '' && needs.assets.result == 'success' && needs.docker.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Skip npm publish for pre-monorepo drafts
+        if: needs.release.outputs.has-sdk != 'true'
+        env:
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          echo "::notice::${RELEASE_TAG} predates the src/apps/sdk monorepo layout; skipping npm publish."
+      - if: needs.release.outputs.has-sdk == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+      - if: needs.release.outputs.has-sdk == 'true'
+        uses: ./.github/actions/setup-bun
+      - if: needs.release.outputs.has-sdk == 'true'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+      - name: Ensure npm CLI supports OIDC trusted publishing
+        if: needs.release.outputs.has-sdk == 'true'
+        run: |
+          npm_version="$(npm --version)"
+          if ! node -e '
+            const parse = v => {
+              const m = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(v.trim());
+              return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ?? ""] : null;
+            };
+            const a = parse(process.argv[1]);
+            const b = parse(process.argv[2]);
+            if (!a || !b) process.exit(1);
+            for (let i = 0; i < 3; i++) {
+              if (a[i] !== b[i]) process.exit(a[i] > b[i] ? 0 : 1);
+            }
+            process.exit(a[3] === "" ? 0 : 1);
+          ' "$npm_version" "11.5.1"; then
+            npm install -g npm@^11.5.1
+          fi
+          npm --version
+      - name: Verify lockstep release version parity
+        id: version
+        if: needs.release.outputs.has-sdk == 'true'
+        env:
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.RELEASE_TAG ?? "";
+            const tagMatch = /^v(3\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(tag);
+            if (!tagMatch) throw new Error(`Invalid release tag: ${tag}`);
+            const version = tagMatch[1];
+            const root = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (root.version !== version) {
+              throw new Error(`Root package.json version (${root.version}) does not match ${version}`);
+            }
+            const sdk = JSON.parse(fs.readFileSync("src/apps/sdk/package.json", "utf8"));
+            if (sdk.name !== "@keyzori/sdk" || sdk.version !== version) {
+              throw new Error(`SDK package.json (${sdk.name}@${sdk.version}) does not match @keyzori/sdk@${version}`);
+            }
+            const versionFile = fs.readFileSync("src/apps/sdk/src/version.ts", "utf8");
+            const sdkVersionMatch = /export\s+const\s+SDK_VERSION\s*=\s*"([^"]+)"/.exec(versionFile);
+            if (!sdkVersionMatch || sdkVersionMatch[1] !== version) {
+              throw new Error(`SDK_VERSION (${sdkVersionMatch?.[1] ?? "missing"}) does not match ${version}`);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+          '
+      - name: Check whether @keyzori/sdk version is already published
+        id: published
+        if: needs.release.outputs.has-sdk == 'true'
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/@keyzori%2fsdk/${PACKAGE_VERSION}")"
+          if [ "$status" = "200" ]; then
+            echo "::notice::@keyzori/sdk@${PACKAGE_VERSION} is already published on npm; skipping publish."
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" = "404" ]; then
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Unexpected npm registry status HTTP ${status} for @keyzori/sdk@${PACKAGE_VERSION}" >&2
+            exit 1
+          fi
+      - name: Install dependencies
+        if: needs.release.outputs.has-sdk == 'true' && steps.published.outputs.already_published != 'true'
+        run: HUSKY=0 bun install --frozen-lockfile
+      - name: Build @keyzori/sdk
+        if: needs.release.outputs.has-sdk == 'true' && steps.published.outputs.already_published != 'true'
+        run: bun run build:sdk
+      - name: Run @keyzori/sdk Node.js runtime tests
+        if: needs.release.outputs.has-sdk == 'true' && steps.published.outputs.already_published != 'true'
+        run: bun run --filter @keyzori/sdk test:node
+      - name: Publish @keyzori/sdk to npm via OIDC trusted publishing
+        if: needs.release.outputs.has-sdk == 'true' && steps.published.outputs.already_published != 'true'
+        working-directory: src/apps/sdk
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dist_tag="$(node -e '
+            const version = process.argv[1];
+            const match = /-([a-zA-Z][0-9a-zA-Z-]*)\./.exec(version);
+            console.log(match ? match[1] : /-beta\./.test(version) ? "beta" : "latest");
+          ' "$PACKAGE_VERSION")"
+          npm publish --provenance --access public --tag "$dist_tag"
+
+  publish:
+    needs: [release, assets, docker, npm]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -213,32 +339,3 @@ jobs:
             if (published.draft || published.tag_name !== release.tag_name)
               throw new Error('GitHub did not publish the release with its expected tag');
             await core.summary.addLink('Published release', published.html_url).write();
-      - name: Notify TypeScript SDK of server release
-        continue-on-error: true
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-          RELEASE_TAG: ${{ needs.release.outputs.tag }}
-        with:
-          script: |
-            const token = process.env.RELEASE_TOKEN;
-            const tag = process.env.RELEASE_TAG;
-            if (!token || !tag) {
-              core.notice('Skipping SDK release dispatch because RELEASE_TOKEN or RELEASE_TAG is unset');
-              return;
-            }
-            const response = await fetch('https://api.github.com/repos/keyzori/sdk/dispatches', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${token}`,
-                Accept: 'application/vnd.github+json',
-                'Content-Type': 'application/json',
-                'X-GitHub-Api-Version': '2022-11-28',
-              },
-              body: JSON.stringify({
-                event_type: 'server-release',
-                client_payload: { tag },
-              }),
-            });
-            if (!response.ok)
-              throw new Error(`SDK release dispatch failed with HTTP ${response.status}: ${await response.text()}`);

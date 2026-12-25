@@ -13,8 +13,13 @@
 		".": {
 			"extra-files": [
 				"compose.yml",
-				".env.example",
-				"src/examples/check-licence.mjs"
+				"src/apps/server/examples/check-licence.mjs",
+				"src/apps/sdk/src/version.ts",
+				{
+					"type": "json",
+					"path": "src/apps/sdk/package.json",
+					"jsonpath": "$.version"
+				}
 			],
 			"initial-version": "3.0.0-beta.1",
 			"package-name": "keyzori",

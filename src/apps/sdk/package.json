@@ -1,0 +1,45 @@
+{
+	"name": "@keyzori/sdk",
+	"version": "3.0.0-beta.6",
+	"description": "Official Node.js TypeScript SDK for Keyzori licence validation and usage metering",
+	"license": "Apache-2.0",
+	"type": "module",
+	"sideEffects": false,
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js",
+			"default": "./dist/index.js"
+		},
+		"./package.json": "./package.json"
+	},
+	"files": [
+		"dist",
+		"README.md"
+	],
+	"engines": {
+		"node": ">=20.0.0"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/keyzori/Keyzori.git",
+		"directory": "src/apps/sdk"
+	},
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	},
+	"scripts": {
+		"build": "bun -e \"import { rm } from 'node:fs/promises'; await rm('dist', { recursive: true, force: true });\" && bunx --bun tsc -p tsconfig.build.json",
+		"typecheck": "bunx --bun tsc --noEmit -p tsconfig.json",
+		"test": "bun test ./tests",
+		"test:node": "node --test ./tests/node-runtime.test.mjs",
+		"prepack": "bun run build"
+	},
+	"devDependencies": {
+		"@keyzori/server": "workspace:*",
+		"@types/node": "22.20.2"
+	}
+}

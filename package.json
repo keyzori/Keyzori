@@ -5,42 +5,46 @@
 	"type": "module",
 	"license": "Apache-2.0",
 	"description": "Internal licence-key management for developer integrations",
-	"packageManager": "bun@1.4.4-canary.20261118.1",
+	"packageManager": "bun@1.5.0",
 	"engines": {
-		"bun": "1.4.5-canary.1"
+		"bun": "1.5.0"
 	},
+	"workspaces": [
+		"src/apps/*"
+	],
 	"scripts": {
 		"prepare": "husky",
-		"dev": "bun --watch src/main.ts",
-		"start": "bun src/main.ts",
-		"master-key": "bun src/main.ts master-key",
-		"check": "bun src/scripts/check.ts",
-		"doctor": "bun src/scripts/doctor.ts",
-		"typecheck": "tsc --noEmit",
+		"dev": "bun --watch src/apps/server/main.ts",
+		"start": "bun src/apps/server/main.ts",
+		"master-key": "bun src/apps/server/main.ts master-key",
+		"build:sdk": "bun run --filter @keyzori/sdk build",
+		"check": "bun src/apps/server/scripts/check.ts",
+		"doctor": "bun src/apps/server/scripts/doctor.ts",
+		"typecheck": "tsc --noEmit -p tsconfig.json && bun run --filter @keyzori/sdk typecheck",
 		"lint": "bun lint --no-script --max-warnings 0",
 		"lint:workflows": "actionlint -color",
 		"format": "bun fmt --no-script",
 		"fmt": "bun fmt --no-script",
 		"format:check": "bun fmt --no-script --check",
-		"test": "bun src/scripts/test-services.ts exec bun test",
-		"test:unit": "bun test src/tests/unit",
-		"db:generate": "bunx --bun --no-install drizzle-kit generate --config=src/drizzle.config.ts",
-		"db:migrate": "bun src/main.ts migrate",
-		"db:check": "bun src/scripts/test-services.ts exec bun src/scripts/check-migrations.ts",
-		"openapi": "bun src/scripts/openapi.ts",
-		"smoke:source": "bun src/scripts/test-services.ts exec bun src/scripts/source-smoke.ts",
-		"smoke:container": "bun src/scripts/test-services.ts exec bun src/scripts/container-smoke.ts",
-		"smoke:compose": "bun src/scripts/compose-smoke.ts"
+		"test": "bun src/apps/server/scripts/test-services.ts exec bun test src/apps/server/tests src/apps/sdk/tests",
+		"test:unit": "bun test src/apps/server/tests/unit src/apps/sdk/tests",
+		"db:generate": "bunx --bun --no-install drizzle-kit generate --config=src/apps/server/drizzle.config.ts",
+		"db:migrate": "bun src/apps/server/main.ts migrate",
+		"db:check": "bun src/apps/server/scripts/test-services.ts exec bun src/apps/server/scripts/check-migrations.ts",
+		"openapi": "bun src/apps/server/scripts/openapi.ts",
+		"smoke:source": "bun src/apps/server/scripts/test-services.ts exec bun src/apps/server/scripts/source-smoke.ts",
+		"smoke:container": "bun src/apps/server/scripts/test-services.ts exec bun src/apps/server/scripts/container-smoke.ts",
+		"smoke:compose": "bun src/apps/server/scripts/compose-smoke.ts"
 	},
 	"devDependencies": {
 		"@commitlint/cli": "21.3.0",
 		"@commitlint/config-conventional": "21.3.0",
 		"@commitlint/types": "21.3.0",
 		"@elysia/openapi": "2.0.0-rc.1",
-		"@types/bun": "1.4.5",
+		"@types/bun": "1.5.0",
 		"drizzle-kit": "1.0.0-rc.6",
 		"husky": "9.1.7",
-		"typescript": "7.0.2"
+		"typescript": "7.1.2"
 	},
 	"overrides": {
 		"fast-uri": "3.1.9"
@@ -50,6 +54,6 @@
 		"drizzle-orm": "1.0.0-rc.6",
 		"elysia": "2.0.0-rc.6",
 		"exact-mirror": "1.2.8",
-		"typebox": "1.4.7"
+		"typebox": "1.4.12"
 	}
 }

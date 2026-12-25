@@ -7,7 +7,12 @@
 !tsconfig.json
 !LICENSE
 !src/
-!src/**
+!src/apps/
+!src/apps/server/
+!src/apps/server/**
+!src/apps/sdk/
+!src/apps/sdk/package.json
+**/dist
 **/tests
 **/node_modules
 **/.env

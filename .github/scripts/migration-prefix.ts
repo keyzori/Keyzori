@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 
-const directory = "src/core/database/migrations";
-const legacyDirectory = "src/apps/server/core/database/migrations";
+const directory = "src/apps/server/core/database/migrations";
+const legacyDirectory = "src/core/database/migrations";
 function git(...args: string[]) {
 	const command = Bun.spawnSync(["git", ...args], { timeout: 15000 });
 	if (command.exitCode !== 0)
@@ -57,7 +57,7 @@ if (import.meta.main) {
 		if (typeof manifest.version !== "string")
 			throw new Error("Invalid base manifest");
 		if (/^3\./.test(manifest.version)) {
-			// The accepted revision can come from the earlier monorepo server path.
+			// The accepted revision can come from the pre-monorepo server path.
 			const baseDirectory = git("ls-tree", "-d", base, "--", directory)
 				? directory
 				: legacyDirectory;
